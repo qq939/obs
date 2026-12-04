@@ -36,7 +36,6 @@ import uvicorn
 import aiofiles
 from contextlib import asynccontextmanager
 import hashlib
-import ipaddress
 import downloader            # 同目录模块（server.py 是脚本启动，目录本身就在 sys.path 上）
 import base64
 
@@ -729,14 +728,10 @@ def list_video_files() -> List[dict]:
         except OSError:
             continue
         old = cached.get(name)
-        same = bool(old and old.get("size") == st.st_size and old.get("mtime") == st.st_mtime)
-        if same:
+        if old and old.get("size") == st.st_size and old.get("mtime") == st.st_mtime:
             duration = float(old.get("duration") or 0.0)
-            # HLS 目录在 9p 挂载上逐个 exists 很慢；文件没变时复用索引里的 hlsReady
-            hls_ready = bool(old.get("hlsReady")) if "hlsReady" in old else hls_exists(name)
         else:
             duration = None      # 新文件/改过 → 下面补探测
-            hls_ready = hls_exists(name)
             stale = True
         videos.append({
             "name": name,
@@ -745,7 +740,7 @@ def list_video_files() -> List[dict]:
             "duration": duration,
             "url": f"/obs/{quote(name)}",
             "hls": f"/hls/{quote(name)}/index.m3u8",
-            "hlsReady": hls_ready,
+            "hlsReady": hls_exists(name),
         })
 
     if len(cached) != len(videos):
@@ -803,15 +798,6 @@ async def lifespan(app: FastAPI):
     os.makedirs(get_hls_dir(), exist_ok=True)
     # 启动日志落盘（供主机 logs/server.log 查看）
     log_line(f"OBS web app running on port {PORT} (obs dir: {app.state.upload_dir}, logs dir: {LOG_DIR})")
-    # 电视注册表：重启后先从磁盘恢复，避免等电视下一次 5 分钟心跳造成离线空窗
-    try:
-        _ensure_tv_registry_loaded()
-    except Exception as exc:
-        log_line("[cast] 启动加载电视注册表失败：%s" % exc)
-    try:
-        _start_server_announcer()
-    except Exception as exc:
-        log_line("[servers] 启动公网注册线程失败：%s" % exc)
     # 启动每日 04:00 的 HLS 检查任务（每天检查缺 HLS 的视频并生成分片）
     cron_task = asyncio.create_task(_hls_cron_loop()) if HLS_CRON_ENABLED else None
     # 视频全量索引：与 HLS 开关无关，每天必刷
@@ -933,34 +919,6 @@ async def websocket_endpoint(websocket: WebSocket):
     except Exception as e:
         print(f"WebSocket Handler Error: {e}", flush=True)
         manager.disconnect(websocket)
-
-@app.api_route("/api/net", methods=["GET", "HEAD"])
-async def api_net():
-    """返回本机在 OCS 公网服务注册表里的内网地址，供 OCS App 服务列表刷新。
-
-    只读公网 /api/servers（缓存 60 秒）；查询失败就用本机最近一次上报值，
-    不读固定 IP、不扫网段。
-    """
-    name = _server_name()
-    servers = await asyncio.to_thread(_fetch_public_servers)
-    me = next((s for s in servers if s.get("name") == name), None)
-    if me is None:
-        me = next((s for s in servers if s.get("public_base") == _server_public_base()), None)
-    rec = me or (dict(_SERVER_SELF) if _SERVER_SELF.get("name") == name else _server_identity())
-    lan_base = str(rec.get("lan_base") or "").strip()
-    parsed = urllib_parse.urlparse(lan_base)
-    return JSONResponse({
-        "ok": bool(lan_base),
-        "name": name,
-        "lan_base": lan_base,
-        "host": parsed.hostname or "",
-        "port": parsed.port or (443 if parsed.scheme == "https" else 80),
-        "public_base": rec.get("public_base") or _server_public_base(),
-        "version": rec.get("version") or _SERVER_VERSION,
-        "source": "public_registry" if me else "self_announce",
-        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    })
-
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
@@ -1765,47 +1723,6 @@ async def homepage(request: Request, sort: str = Query("time")):
                 }
                 countEl.textContent = files.length;
                 modalEl.style.display = 'flex';
-            }
-
-            // 磁力/网址粘贴后的下载确认：先弹窗，确认后才提交
-            function escapeHtml(t) {
-                return String(t == null ? '' : t).replace(/[&<>"']/g, function (c) {
-                    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-                });
-            }
-
-            var __lastLinkConfirm = '';
-            var __lastLinkAt = 0;
-            function showLinkConfirm(text) {
-                var nowMs = Date.now();
-                if (text === __lastLinkConfirm && nowMs - __lastLinkAt < 800) return;
-                __lastLinkConfirm = text; __lastLinkAt = nowMs;
-                const isMagnet = /^magnet:\?/i.test(text);
-                const prev = document.getElementById('linkConfirmModal');
-                if (prev) prev.remove();
-                const wrap = document.createElement('div');
-                wrap.id = 'linkConfirmModal';
-                wrap.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:9999';
-                wrap.innerHTML = '<div style="background:#161b22;color:#e6edf3;padding:20px 22px;border-radius:12px;max-width:560px;width:90%;border:1px solid #30363d;box-shadow:0 12px 40px rgba(0,0,0,.5)">'
-                    + '<div style="font-size:16px;font-weight:600;margin-bottom:10px">' + (isMagnet ? '添加磁力任务' : '下载这个链接') + '</div>'
-                    + '<div style="font-size:13px;line-height:1.6;word-break:break-all;color:#8b949e;max-height:140px;overflow:auto">' + escapeHtml(text) + '</div>'
-                    + '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">'
-                    + '<button type="button" id="linkConfirmCancel" style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:8px;padding:7px 14px;cursor:pointer">取消</button>'
-                    + '<button type="button" id="linkConfirmOk" style="background:#238636;color:#fff;border:0;border-radius:8px;padding:7px 16px;cursor:pointer">开始下载</button>'
-                    + '</div></div>';
-                document.body.appendChild(wrap);
-                var cancelBtn = wrap.querySelector('#linkConfirmCancel');
-                var okBtn = wrap.querySelector('#linkConfirmOk');
-                cancelBtn.onclick = function () { wrap.remove(); };
-                okBtn.onclick = function () { wrap.remove(); submitDlLink(text); };
-                // 默认不下载：焦点给「取消」，Esc/Enter 都按取消处理
-                setTimeout(function () { try { cancelBtn.focus(); } catch (e) {} }, 0);
-                wrap.addEventListener('keydown', function (ev) {
-                    if (ev.key === 'Escape') { ev.preventDefault(); wrap.remove(); }
-                    else if (ev.key === 'Enter' && document.activeElement !== okBtn) {
-                        ev.preventDefault(); wrap.remove();
-                    }
-                });
             }
 
             function cancelPasteUpload() {
@@ -2631,35 +2548,6 @@ async def homepage(request: Request, sort: str = Query("time")):
 
             // 页面任意位置粘贴：优先用 Entry API 还原文件夹结构；纯文本粘贴保持默认行为
             document.addEventListener('paste', async (e) => {
-                const tgt = e && e.target;
-
-                const editable = !!(tgt && (tgt.tagName === 'TEXTAREA' || tgt.tagName === 'INPUT'
-
-                        || tgt.isContentEditable
-
-                        || (tgt.closest && tgt.closest('textarea, input, [contenteditable="true"]'))));
-
-                const cb0 = (e && e.clipboardData) || window.clipboardData;
-
-                // 公告栏等文本输入框：链接照常粘进文本框，同时异步弹一次下载确认，不阻止默认粘贴
-
-                if (editable) {
-
-                    let t0 = '';
-
-                    try { t0 = (cb0 && cb0.getData && cb0.getData('text/plain')) || ''; } catch (err0) { t0 = ''; }
-
-                    const m0 = t0.match(/magnet:\?[^\s"']+/i);
-
-                    const u0 = m0 ? null : t0.match(/https?:\/\/[^\s"'<>]+/i);
-
-                    const link0 = m0 ? m0[0] : (u0 ? u0[0] : '');
-
-                    if (link0) setTimeout(function () { showLinkConfirm(link0); }, 0);
-
-                    return;
-
-                }
                 const cb = (e && e.clipboardData) || window.clipboardData;
                 if (!cb) return;
                 let entRes = null;
@@ -2682,12 +2570,12 @@ async def homepage(request: Request, sort: str = Query("time")):
                     const m = text.match(/magnet:\?[^\s"']+/i);
                     if (m) {
                         e.preventDefault();
-                        showLinkConfirm(m[0]);
+                        submitMagnet(m[0]);
                     } else {
                         const u = text.match(/https?:\/\/[^\s"'<>]+/i);
                         if (u) {
                             e.preventDefault();
-                            showLinkConfirm(u[0]);
+                            submitDlLink(u[0]);
                         }
                     }
                     return;
@@ -2747,8 +2635,7 @@ async def homepage(request: Request, sort: str = Query("time")):
                 }
             }
 
-
-        function copyNoticeToClipboard() {
+            function copyNoticeToClipboard() {
                 try {
                     const contentEl = document.getElementById('notice-content');
                     const content = contentEl.value || '';
@@ -2794,153 +2681,9 @@ async def homepage(request: Request, sort: str = Query("time")):
                 }
             }
 
-            // 公告栏粘贴：统一走 append（不覆盖、不按光标插入），手机长按粘贴与
-            // 桌面 Ctrl+V 都落到这里；读不到 clipboardData 时再用异步剪贴板兜底。
-            function appendNoticeText(text) {
-                var el = document.getElementById('notice-content');
-                if (!el) return false;
-                var add = String(text == null ? '' : text);
-                if (!add) return false;
-                el.value = (el.value || '') + add;
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                try {
-                    el.focus();
-                    el.setSelectionRange(el.value.length, el.value.length);
-                } catch (e) {}
-                var st = document.getElementById('formUploadStatus');
-                if (st) {
-                    st.textContent = '已追加粘贴内容';
-                    setTimeout(function () { st.textContent = ''; }, 1500);
-                }
-                return true;
-            }
-
-            function pasteClipboardIntoNotice() {
-                var st = document.getElementById('formUploadStatus');
-                if (!(navigator.clipboard && navigator.clipboard.readText)) {
-                    if (st) {
-                        st.textContent = '浏览器不支持读取剪贴板，请长按输入框选择粘贴';
-                        setTimeout(function () { st.textContent = ''; }, 2500);
-                    }
-                    return;
-                }
-                navigator.clipboard.readText().then(function (t) {
-                    if (!appendNoticeText(t) && st) {
-                        st.textContent = '剪贴板为空';
-                        setTimeout(function () { st.textContent = ''; }, 1500);
-                    }
-                }).catch(function () {
-                    if (st) {
-                        st.textContent = '未授权读取剪贴板，请长按输入框选择粘贴';
-                        setTimeout(function () { st.textContent = ''; }, 2500);
-                    }
-                });
-            }
-
             // Notice Board Logic
             document.addEventListener('DOMContentLoaded', () => {
                 const noticeArea = document.getElementById('notice-content');
-                // 公告栏粘贴超链接/磁力：文字照常粘进去，同时弹下载确认
-                if (noticeArea && !noticeArea.__noticePasteBound) {
-                    noticeArea.__noticePasteBound = true;
-                    // 手机 Chrome：软键盘常常不发 ctrlKey，按钮 + textarea 自身监听兜底
-                    if (!noticeArea.__noticeKeysV2) {
-                        noticeArea.__noticeKeysV2 = true;
-                        noticeArea.addEventListener('keydown', function (ev) {
-                            if (!(ev.ctrlKey || ev.metaKey)) return;
-                            var k = (ev.key || '').toLowerCase();
-                            if (k === 'x') {
-                                ev.preventDefault();
-                                if (typeof resetNotice === 'function') resetNotice();
-                                else noticeArea.value = '';
-                            } else if (k === 'c') {
-                                var sel = String(window.getSelection() || '');
-                                if (sel.trim()) return;
-                                ev.preventDefault();
-                                var text = noticeArea.value || '';
-                                if (navigator.clipboard && navigator.clipboard.writeText) {
-                                    navigator.clipboard.writeText(text).catch(function () {});
-                                }
-                            } else if (k === 'v') {
-                                // Ctrl+V：不阻止默认，优先让 paste 事件带 clipboardData；
-                                // 手机 Chrome / CDP 不发带数据的 paste 时，250ms 后读剪贴板兜底。
-                                noticeArea.__ctrlVPending = Date.now();
-                                setTimeout(function () {
-                                    if (noticeArea.__ctrlVPending) {
-                                        noticeArea.__ctrlVPending = 0;
-                                        pasteClipboardIntoNotice();
-                                    }
-                                }, 250);
-                            }
-                        });
-                    }
-                    // Ctrl+C：没有选中文字时直接复制公告栏
-                    if (!noticeArea.__noticeCopyBound) {
-                        noticeArea.__noticeCopyBound = true;
-                        noticeArea.__noticeCutBound = true;
-                        document.addEventListener('keydown', function (ev) {
-                            var key = (ev.key || '').toLowerCase();
-                            if (!(ev.ctrlKey || ev.metaKey)) return;
-                            if (key === 'x') {
-                                // Ctrl+X：清空公告栏（等同右上角 x）
-                                var t2 = ev.target || {};
-                                var inNotice2 = (t2 === noticeArea);
-                                if (!inNotice2 && (t2.tagName === 'TEXTAREA' || t2.tagName === 'INPUT' || t2.isContentEditable)) return;
-                                ev.preventDefault();
-                                if (typeof resetNotice === 'function') { resetNotice(); }
-                                else { noticeArea.value = ''; }
-                                var el2 = document.getElementById('formUploadStatus');
-                                if (el2) { el2.textContent = '公告栏已清空'; setTimeout(function () { el2.textContent = ''; }, 1500); }
-                                return;
-                            }
-                            if (key !== 'c') return;
-                            var t = ev.target || {};
-                            var inNotice = (t === noticeArea);
-                            if (!inNotice && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable)) return;
-                            var sel = (window.getSelection && String(window.getSelection())) || '';
-                            if (sel.trim()) return;   // 有选中文字就走浏览器默认复制
-                            var text = (noticeArea.value || '').trim();
-                            if (!text) return;
-                            ev.preventDefault();
-                            var done = function () {
-                                var el = document.getElementById('formUploadStatus');
-                                if (el) { el.textContent = '已复制公告栏内容'; setTimeout(function () { el.textContent = ''; }, 1500); }
-                            };
-                            if (navigator.clipboard && navigator.clipboard.writeText) {
-                                navigator.clipboard.writeText(text).then(done).catch(function () {});
-                            } else {
-                                var ta = document.createElement('textarea');
-                                ta.value = text; document.body.appendChild(ta); ta.select();
-                                try { document.execCommand('copy'); done(); } catch (e) {}
-                                document.body.removeChild(ta);
-                            }
-                        });
-                    }
-                    noticeArea.addEventListener('paste', function (ev) {
-                        var cb = ev.clipboardData || window.clipboardData;
-                        var t = '';
-                        if (cb) {
-                            try { t = cb.getData('text/plain') || ''; } catch (err) { t = ''; }
-                        }
-                        // paste 事件到了：取消 Ctrl+V 的兜底，避免追加两次
-                        noticeArea.__ctrlVPending = 0;
-                        if (!t) {
-                            // 手机 Chrome 有时 paste 事件里没有 clipboardData，改用异步读取
-                            ev.preventDefault();
-                            pasteClipboardIntoNotice();
-                            return;
-                        }
-                        // 统一 append：不按光标插入、不覆盖原公告
-                        ev.preventDefault();
-                        appendNoticeText(t);
-                        var mm = t.match(/magnet:\?[^\s"']+/i);
-                        var uu = mm ? null : t.match(/https?:\/\/[^\s"'<>]+/i);
-                        var link = mm ? mm[0] : (uu ? uu[0] : '');
-                        if (link && typeof showLinkConfirm === 'function') {
-                            setTimeout(function () { showLinkConfirm(link); }, 0);
-                        }
-                    }, true);
-                }
                 const statusIndicator = document.getElementById('ws-status-indicator');
                 
                 // WebSocket connection
@@ -3024,14 +2767,14 @@ async def homepage(request: Request, sort: str = Query("time")):
             });
         </script>
         <script>
-            // 优先当前页 origin：手机/内网从哪个地址打开，上传和下载就回同一个地址。
-            // 只有在 origin 不可用时才回退到部署时的本地/公网地址。
-            var DOWNLOAD_HOST_PRIMARY = (window.location && window.location.origin
-                && window.location.origin !== "null")
-                ? window.location.origin : "__OCS_LOCAL_BASE__";
+            // 下载/打开：先试宿主机本地地址 http://localhost:19082，不可用再回退域名 https://ocs.dimond.top
+            // 页面文字只展示域名 https://ocs.dimond.top；本地地址仅用于加速探测（二者指向同一服务）
+            // 回退必须用 https：页面本身是 https，向 http 域名发 XHR/fetch 会被浏览器按混合内容拦截。
+            var DOWNLOAD_HOST_PRIMARY = "__OCS_LOCAL_BASE__";
             var DOWNLOAD_HOST_FALLBACK = "__OCS_FALLBACK_BASE__";
 
-            var OBS_HOSTS = [DOWNLOAD_HOST_PRIMARY];
+            // 上传/接口地址：先试 http://localhost:19082，不可达再回退域名 https://ocs.dimond.top
+            var OBS_HOSTS = [DOWNLOAD_HOST_PRIMARY, DOWNLOAD_HOST_FALLBACK];
             var _obsBasePromise = null;
             function obsBase() {
                 if (!_obsBasePromise) {
@@ -4377,10 +4120,10 @@ async def upload_file_put(filename: str, request: Request):
 # ============================================================================
 
 @app.get("/video")
-async def video_page(request: Request):
+async def video_page():
     """视频页面 - 使用静态文件。
     页面里 app.js 是静态文件，拿不到服务端模板替换，所以在这里注入 window.__OCS_CFG__：
-    hosts = 当前页面 origin；urlHead = 对外地址前缀。
+    hosts = 接口主机候选（优先宿主本地地址，失败回退对外域名），urlHead = 对外地址前缀。
     不注入的话 app.js 只能写死，换机器部署就会去拉别的机器的视频列表。"""
     static_dir = get_video_static_dir()
     index_path = os.path.join(static_dir, "index.html")
@@ -4388,15 +4131,11 @@ async def video_page(request: Request):
         return HTMLResponse(content="<h1>Video page not found</h1>", status_code=404)
     with open(index_path, "r", encoding="utf-8") as f:
         html = f.read()
-    # 不再展示/回退外网域名：从哪个地址打开 video 就用哪个 origin
-    # 反向代理后面 request 是 http，Host 是公网域名时按 url_head 的 scheme 还原 https
-    host = request.headers.get("host") or request.url.netloc
-    public_host = urllib_parse.urlparse(url_head).netloc
-    scheme = (request.headers.get("x-forwarded-proto")
-              or ("https" if host == public_host and url_head.startswith("https")
-                  else request.url.scheme))
-    host_origin = "%s://%s" % (scheme, host) if host else ""
-    hosts = [host_origin] if host_origin else []
+    hosts = []
+    for h in (os.environ.get("OCS_LOCAL_BASE", "http://localhost:19082"), url_head):
+        h = (h or "").rstrip("/")
+        if h and h not in hosts:
+            hosts.append(h)
     cfg = '{"hosts": %s, "urlHead": %s}' % (json.dumps(hosts), json.dumps(url_head))
     inject = '<script>window.__OCS_CFG__ = %s;</script>' % cfg
     if "</head>" in html:
@@ -5400,378 +5139,53 @@ async def tv_ws(ws: WebSocket):
 # 电视地址：服务器「按需探测」而不是让电视定时上报。
 # 电视上只开一个固定端口（18099），服务器要知道在线与否就 GET /ping 一次；待机零流量。
 # 地址来源优先级：环境变量 OCS_TV_HOSTS > 上次上报/探测成功的地址（落盘）> 旧版 App 的心跳。
-# 电视注册表（新方案，唯一来源）：TV App 启动时 + 每 5 分钟向 OCS 公网 /api/tv/announce 报到；
-# 所有 OCS 服务端只从 OCS 公网 /api/tv/registry 拉地址（缓存 60 秒）。
-# 不做局域网扫描，也不使用本地落盘/固定网段兜底；查询失败就等下一轮。
 _TV_PORT_DEFAULT = 18099
-_TV_PUBLIC_BASE = os.environ.get("OCS_TV_PUBLIC_BASE", "https://ocs.dimond.top").rstrip("/")
-_TV_REGISTRY_URL = _TV_PUBLIC_BASE + "/api/tv/registry"
-_TV_ANNOUNCE_URL = _TV_PUBLIC_BASE + "/api/tv/announce"
-_TV_REGISTRY: Dict[str, dict] = {}      # 本机直接收到的报到（公网实例是注册表数据源）
+_TV_HOSTS_ENV = [h.strip() for h in os.environ.get("OCS_TV_HOSTS", "").split(",") if h.strip()]
+_TV_REGISTRY: Dict[str, dict] = {}      # 旧版 App（<=1.5）每 10 秒上报，仍然兼容
 _TV_REGISTRY_LOCK = threading.Lock()
-_TV_REGISTRY_IO_LOCK = threading.Lock() # 落盘串行化，避免两个报到同时写坏 json
-_TV_REGISTRY_LOADED = {"done": False}   # 启动时从 logs/tv_registry.json 只加载一次
-_TV_TTL = 900.0                         # 15 分钟：电视 5 分钟一次心跳，掉线后最多 15 分钟仍可查
-_TV_PUBLIC_CACHE_TTL = 60.0             # 公网注册表缓存 60 秒，避免每次 cast 都请求
-_TV_PUBLIC_CACHE = {"at": 0.0, "tvs": [], "error": None}
-_TV_PUBLIC_LOCK = threading.Lock()
-_TV_PUBLIC_LAST = {"key": None}
+_TV_TTL = 45.0
 _TV_PROBE_TTL = 3.0                     # 探测结果缓存：网页 5 秒一问，实际最多 3 秒探一次
 _TV_PROBE_TIMEOUT = 0.6
 _TV_PROBE_CACHE = {"at": 0.0, "tv": None}
-_TV_LAST_OK = {"at": 0.0, "tv": None}   # 最近一次探测成功，短暂宽限避免状态闪烁
 _TV_PROBE_LOCK = threading.Lock()
+_TV_STATE_PATH = os.path.join(LOG_DIR or ".", "tv_address.json")
+# 电视 IP 会变（DHCP）。已知地址都探不通时，扫一遍网段找 18099 端口，
+# 找到就自动更新地址，免得每次换 IP 都要人工报到。
+_TV_SCAN_CIDR = os.environ.get("OCS_TV_SCAN", "192.168.0.0/24,192.168.8.0/24")
+_TV_SCAN_INTERVAL = 120.0
+_TV_SCAN_STATE = {"at": 0.0}
 
 
-def _valid_tv_ip(ip: str) -> bool:
-    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip or ""):
-        return False
-    try:
-        return all(0 <= int(part) <= 255 for part in ip.split("."))
-    except Exception:
-        return False
-
-
-def _tv_registry_disk_path() -> str:
-    """电视注册表落盘路径：logs/tv_registry.json（LOG_DIR 与 server.log 相同）。"""
-    return os.path.join(LOG_DIR, "tv_registry.json")
-
-
-def _tv_registry_row(rec: dict, now: float) -> Optional[dict]:
-    """把一条磁盘/内存记录规整成稳定结构；IP 非法或已过 TTL 返回 None。"""
-    if not isinstance(rec, dict):
+def _scan_lan_for_tv() -> Optional[dict]:
+    """并发扫网段找电视。最多两分钟一次，扫不到就返回 None。"""
+    now = time.time()
+    if now - _TV_SCAN_STATE["at"] < _TV_SCAN_INTERVAL:
         return None
-    ip = str(rec.get("ip") or "").strip()
-    if not _valid_tv_ip(ip):
-        return None
+    _TV_SCAN_STATE["at"] = now
     try:
-        port = int(rec.get("port") or _TV_PORT_DEFAULT)
-    except (TypeError, ValueError):
-        port = _TV_PORT_DEFAULT
-    if not (1 <= port <= 65535):
-        port = _TV_PORT_DEFAULT
-    raw_seen = rec.get("last_seen")
-    if raw_seen is None:
-        raw_seen = rec.get("last_seen_ts")
-    try:
-        seen_at = float(raw_seen or 0)
-    except (TypeError, ValueError):
-        seen_at = 0.0
-    if seen_at <= 0 or now - seen_at > _TV_TTL:
-        return None
-    return {"ip": ip, "port": port,
-            "name": str(rec.get("name") or "")[:64],
-            "ver": str(rec.get("ver") or "")[:32],
-            "last_seen": seen_at}
-
-
-def _tv_registry_load_from_disk() -> int:
-    """启动时把磁盘注册表读回内存；只保留 TTL 内的合法记录，绝不扫网段。"""
-    path = _tv_registry_disk_path()
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        log_line("[cast] 电视注册表磁盘文件不存在，从空表开始：%s" % path)
-        return 0
+        import ipaddress
+        specs = [s.strip() for s in str(_TV_SCAN_CIDR).replace(";", ",").split(",") if s.strip()]
+        hosts = []
+        seen = set()
+        for spec in specs:
+            for ip in ipaddress.ip_network(spec, strict=False).hosts():
+                text = str(ip)
+                if text not in seen:
+                    seen.add(text)
+                    hosts.append(text)
     except Exception as exc:
-        log_line("[cast] 读取电视注册表失败（%s）：%s；从空表开始" % (path, exc))
-        return 0
-    records = data.get("tvs") if isinstance(data, dict) else data
-    if not isinstance(records, list):
-        records = []
-    now = time.time()
-    loaded: Dict[str, dict] = {}
-    for rec in records:
-        row = _tv_registry_row(rec, now)
-        if row is not None:
-            loaded["%s:%d" % (row["ip"], row["port"])] = row
-    with _TV_REGISTRY_LOCK:
-        _TV_REGISTRY.clear()
-        _TV_REGISTRY.update(loaded)
-    log_line("[cast] 已从磁盘加载电视注册表 %d 条（TTL %ds）：%s" % (
-        len(loaded), int(_TV_TTL),
-        ", ".join("%s:%s" % (r["ip"], r["port"]) for r in loaded.values()) or "-"))
-    return len(loaded)
-
-
-def _ensure_tv_registry_loaded() -> None:
-    """幂等加载：启动时调用；registry/presence 首次读取也会兜底调用。"""
-    if _TV_REGISTRY_LOADED["done"]:
-        return
-    with _TV_REGISTRY_IO_LOCK:
-        if _TV_REGISTRY_LOADED["done"]:
-            return
-        _tv_registry_load_from_disk()
-        _TV_REGISTRY_LOADED["done"] = True
-
-
-def _tv_registry_persist() -> None:
-    """把当前内存注册表原子写入 logs/tv_registry.json；失败只记日志，不影响报到。"""
-    path = _tv_registry_disk_path()
-    with _TV_REGISTRY_IO_LOCK:
-        now = time.time()
-        with _TV_REGISTRY_LOCK:
-            rows = []
-            for rec in _TV_REGISTRY.values():
-                row = _tv_registry_row(rec, now)
-                if row is not None:
-                    rows.append(row)
-        payload = {"updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                   "ttl_sec": int(_TV_TTL), "tvs": rows}
-        tmp = path + ".tmp"
-        try:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        except Exception as exc:
-            log_line("[cast] 写电视注册表失败（%s）：%s" % (path, exc))
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-
-
-def _fetch_public_tv_registry(force: bool = False) -> list:
-    """从 OCS 公网注册表拉电视列表，缓存 60 秒；失败也缓存空列表，绝不转去扫网段。"""
-    now = time.time()
-    with _TV_PUBLIC_LOCK:
-        if not force and now - _TV_PUBLIC_CACHE["at"] < _TV_PUBLIC_CACHE_TTL:
-            return [dict(t) for t in _TV_PUBLIC_CACHE["tvs"]]
-        tvs, error = [], None
-        try:
-            req = urllib_request.Request(_TV_REGISTRY_URL, headers={
-                "Accept": "application/json", "User-Agent": "ocs-tv-registry/1.0"})
-            with urllib_request.urlopen(req, timeout=4.0) as resp:
-                data = json.loads(resp.read().decode("utf-8") or "{}")
-            if not isinstance(data, dict):
-                raise ValueError("bad registry payload")
-            for rec in (data.get("tvs") or []):
-                if not isinstance(rec, dict):
-                    continue
-                ip = str(rec.get("ip") or "").strip()
-                if not _valid_tv_ip(ip):
-                    continue
-                try:
-                    port = int(rec.get("port") or _TV_PORT_DEFAULT)
-                except (TypeError, ValueError):
-                    port = _TV_PORT_DEFAULT
-                tvs.append({"ip": ip, "port": port,
-                            "name": str(rec.get("name") or "")[:64],
-                            "ver": str(rec.get("ver") or "")[:32],
-                            "last_seen": rec.get("last_seen"),
-                            "age_sec": rec.get("age_sec")})
-        except Exception as exc:
-            error = str(exc)
-        _TV_PUBLIC_CACHE.update({"at": time.time(), "tvs": tvs, "error": error})
-        key = ("err:" + error) if error else "ok:" + ",".join(
-            "%s:%s" % (t["ip"], t["port"]) for t in tvs)
-        if key != _TV_PUBLIC_LAST["key"]:
-            _TV_PUBLIC_LAST["key"] = key
-            if error:
-                log_line("[cast] 公网电视注册表查询失败（%s）：%s；等下一轮，不扫网段" % (_TV_REGISTRY_URL, error))
-            elif tvs:
-                log_line("[cast] 公网电视注册表：%s" % ", ".join(
-                    "%s:%s" % (t["ip"], t["port"]) for t in tvs))
-            else:
-                log_line("[cast] 公网电视注册表为空（电视 App 尚未报到）")
-        return [dict(t) for t in tvs]
-
-
-def _dedupe_hosts(hosts) -> list:
-    seen, out = set(), []
-    for host in hosts:
-        h = str(host or "").strip()
-        if not h or h in seen:
-            continue
-        seen.add(h)
-        out.append(h)
-    return out
-
-# ============================================================================
-# 服务端内网地址注册表（唯一来源：OCS 公网 /api/servers）
-# 每个实例启动时 + 每 5 分钟上报 {name, lan_base, public_base, version, at}；
-# 读取别人的内网地址也只走公网，缓存 60 秒；失败就等下一轮，不扫网段、不读固定 IP。
-# ============================================================================
-_SERVER_REGISTRY_URL = _TV_PUBLIC_BASE + "/api/servers"
-_SERVER_ANNOUNCE_URL = _TV_PUBLIC_BASE + "/api/servers/announce"
-_SERVER_VERSION = os.environ.get("OCS_SERVER_VERSION") or "1.0"
-_SERVER_TTL = 900.0
-_SERVER_CACHE_TTL = 60.0
-_SERVER_ANNOUNCE_INTERVAL = 300.0
-_SERVER_CACHE = {"at": 0.0, "servers": [], "error": None}
-_SERVER_CACHE_LOCK = threading.Lock()
-_SERVER_CACHE_LAST = {"key": None}
-_SERVER_SELF = {"name": "", "lan_base": "", "public_base": "", "version": _SERVER_VERSION, "at": ""}
-_SERVER_ANNOUNCE_STARTED = {"done": False}
-_SERVER_REGISTRY: Dict[str, dict] = {}
-_SERVER_REGISTRY_LOCK = threading.Lock()
-
-
-def _server_name() -> str:
-    return (os.environ.get("OCS_SERVER_NAME") or os.environ.get("SITE_NAME") or "ocs").strip()[:64]
-
-
-def _server_public_base() -> str:
-    return (os.environ.get("OCS_PUBLIC_BASE") or url_head).rstrip("/")
-
-
-def _read_lan_base() -> str:
-    """读宿主机任务每分钟写入的 lan_base.txt（19082/19086）。
-
-    host-network 容器（202）没有这个文件时，用 UDP connect 让内核选出口网卡，
-    取本机地址；仍然不扫描。bridge 容器取到 172.x 时返回空，等宿主机任务写文件。
-    """
-    candidates = [
-        os.path.join(os.getcwd(), "lan_base.txt"),
-        "/data/lan_base.txt",
-        os.path.join(os.path.dirname(__file__), "..", "..", "lan_base.txt"),
-    ]
-    for path in candidates:
-        try:
-            if os.path.isfile(path):
-                base = open(path, encoding="utf-8").read().strip()
-                if base.startswith("http://") or base.startswith("https://"):
-                    return base.rstrip("/")
-        except OSError:
-            pass
-    env = (os.environ.get("OCS_LAN_BASE") or "").strip()
-    if env.startswith("http://") or env.startswith("https://"):
-        return env.rstrip("/")
+        log_line("[cast] 扫描网段配置无效 %s：%s" % (_TV_SCAN_CIDR, exc))
+        return None
+    log_line("[cast] 已知地址都不通，开始扫描 %s 找电视…" % _TV_SCAN_CIDR)
     try:
-        import socket as _socket
-        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
-        try:
-            # UDP connect 不发包，只让内核按默认路由选一个本机地址
-            sock.connect(("223.5.5.5", 53))
-            ip = sock.getsockname()[0]
-        finally:
-            sock.close()
-        if ip and not ip.startswith(("127.", "169.254.", "172.", "192.168.65.")):
-            return "http://%s:%d" % (ip, PORT)
-    except Exception:
-        pass
-    return ""
-
-
-def _server_identity() -> dict:
-    return {
-        "name": _server_name(),
-        "lan_base": _read_lan_base(),
-        "public_base": _server_public_base(),
-        "version": _SERVER_VERSION,
-    }
-
-
-def _fetch_public_servers(force: bool = False) -> list:
-    """读 OCS 公网服务注册表，缓存 60 秒；失败缓存空列表，等下一轮。"""
-    now = time.time()
-    with _SERVER_CACHE_LOCK:
-        if not force and now - _SERVER_CACHE["at"] < _SERVER_CACHE_TTL:
-            return [dict(s) for s in _SERVER_CACHE["servers"]]
-        servers, error = [], None
-        try:
-            req = urllib_request.Request(_SERVER_REGISTRY_URL, headers={
-                "Accept": "application/json", "User-Agent": "ocs-server-registry/1.0"})
-            with urllib_request.urlopen(req, timeout=4.0) as resp:
-                data = json.loads(resp.read().decode("utf-8") or "{}")
-            if not isinstance(data, dict):
-                raise ValueError("bad servers payload")
-            for rec in (data.get("servers") or []):
-                if not isinstance(rec, dict):
-                    continue
-                name = str(rec.get("name") or "").strip()[:64]
-                if not name:
-                    continue
-                servers.append({
-                    "name": name,
-                    "lan_base": str(rec.get("lan_base") or "").strip()[:200],
-                    "public_base": str(rec.get("public_base") or "").strip()[:200],
-                    "version": str(rec.get("version") or "")[:32],
-                    "last_seen": rec.get("last_seen"),
-                    "age_sec": rec.get("age_sec"),
-                })
-        except Exception as exc:
-            error = str(exc)
-        _SERVER_CACHE.update({"at": time.time(), "servers": servers, "error": error})
-        key = ("err:" + error) if error else "ok:" + ",".join(
-            "%s=%s" % (s["name"], s["lan_base"]) for s in servers)
-        if key != _SERVER_CACHE_LAST["key"]:
-            _SERVER_CACHE_LAST["key"] = key
-            if error:
-                log_line("[servers] 公网服务注册表查询失败（%s）：%s；等下一轮" % (_SERVER_REGISTRY_URL, error))
-            else:
-                log_line("[servers] 公网服务注册表：%s" % ", ".join(
-                    "%s=%s" % (s["name"], s["lan_base"] or "-") for s in servers))
-        return [dict(s) for s in servers]
-
-
-def _announce_server_once() -> bool:
-    payload = _server_identity()
-    payload["at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib_request.Request(_SERVER_ANNOUNCE_URL, data=data, method="POST",
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib_request.urlopen(req, timeout=5.0) as resp:
-            if not (200 <= resp.status < 300):
-                raise ValueError("HTTP %s" % resp.status)
+        with ThreadPoolExecutor(max_workers=96) as pool:
+            for res in pool.map(lambda ip: _probe_one(ip, _TV_PORT_DEFAULT), hosts):
+                if res:
+                    log_line("[cast] 扫描命中 %s（%s）" % (res["ip"], res.get("ver") or "?"))
+                    return res
     except Exception as exc:
-        log_line("[servers] 公网服务注册上报失败（等 5 分钟重试）：%s" % exc)
-        return False
-    _SERVER_SELF.update(payload)
-    log_line("[servers] 已上报 %s lan=%s public=%s" % (
-        payload["name"], payload["lan_base"] or "-", payload["public_base"]))
-    return True
-
-
-def _start_server_announcer() -> None:
-    """启动后台线程：立即上报一次，之后每 5 分钟一次；不阻塞请求。"""
-    if _SERVER_ANNOUNCE_STARTED["done"]:
-        return
-    _SERVER_ANNOUNCE_STARTED["done"] = True
-
-    def _loop():
-        while True:
-            try:
-                _announce_server_once()
-            except Exception as exc:
-                log_line("[servers] 上报线程异常：%s" % exc)
-            time.sleep(_SERVER_ANNOUNCE_INTERVAL)
-
-    threading.Thread(target=_loop, name="server-registry-announce", daemon=True).start()
-
-
-def _prune_server_registry(now=None) -> None:
-    now = now or time.time()
-    with _SERVER_REGISTRY_LOCK:
-        for key, rec in list(_SERVER_REGISTRY.items()):
-            if now - (rec.get("last_seen") or 0) > _SERVER_TTL:
-                _SERVER_REGISTRY.pop(key, None)
-
-
-def _server_registry_snapshot() -> list:
-    now = time.time()
-    _prune_server_registry(now)
-    out = []
-    with _SERVER_REGISTRY_LOCK:
-        for rec in list(_SERVER_REGISTRY.values()):
-            seen_at = rec.get("last_seen") or 0
-            out.append({
-                "name": rec.get("name") or "",
-                "lan_base": rec.get("lan_base") or "",
-                "public_base": rec.get("public_base") or "",
-                "version": rec.get("version") or "",
-                "at": rec.get("at") or "",
-                "last_seen": datetime.fromtimestamp(seen_at).isoformat(timespec="seconds"),
-                "last_seen_ts": round(seen_at, 3),
-                "age_sec": int(max(0.0, now - seen_at)),
-            })
-    out.sort(key=lambda r: r["name"])
-    return out
+        log_line("[cast] 扫描失败：%s" % exc)
+    return None
 
 
 def _split_host(host: str):
@@ -5787,30 +5201,62 @@ def _split_host(host: str):
             return ip.strip(), _TV_PORT_DEFAULT
     return host, _TV_PORT_DEFAULT
 
-def _forward_ocs(path: str, payload: Optional[dict] = None) -> Optional[dict]:
-    """非 OCS 主实例把投屏/进度指令转发到公网 OCS；OCS 自己绝不转发（防递归）。"""
-    if _server_name() == "ocs":
-        return None
-    url = _TV_PUBLIC_BASE + path
-    data = None
-    method = "GET"
-    if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
-        method = "POST"
-    req = urllib_request.Request(url, data=data, method=method,
-                                 headers={"Content-Type": "application/json"})
+
+def _load_saved_tvs() -> list:
+    """记住过的电视地址（可能有几台：投影仪、手机上装的测试端）。最近的排前面。"""
     try:
-        with urllib_request.urlopen(req, timeout=8.0) as resp:
-            return json.loads(resp.read().decode("utf-8") or "{}")
+        with open(_TV_STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except Exception:
+        return []
+    hosts = data.get("hosts")
+    out = []
+    if isinstance(hosts, list):
+        out = [str(h) for h in hosts if h]
+    legacy = data.get("host")
+    if legacy and legacy not in out:
+        # 旧格式（只有一个地址）也能读
+        out.insert(0, legacy)
+    return out
+
+
+def _save_tv(host: str) -> None:
+    """记住这台电视的地址并提到最前面；下次先探它，免得再问电视一遍。
+
+    存成列表是因为可能同时有多台（投影仪 + 手机测试端）。只留一台的话，
+    测试用的手机一启动就会把投影仪顶掉，投影仪就"消失"了。
+    """
+    if not host:
+        return
+    hosts = _load_saved_tvs()
+    if hosts and hosts[0] == host:
+        return
+    hosts = [host] + [h for h in hosts if h != host]
+    try:
+        os.makedirs(os.path.dirname(_TV_STATE_PATH) or ".", exist_ok=True)
+        with open(_TV_STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump({"hosts": hosts[:8], "at": datetime.now().isoformat(timespec="seconds")}, f)
     except Exception as exc:
-        log_line("[cast] 转发 OCS %s 失败：%s" % (path, exc))
-        return None
+        log_line("[cast] 保存电视地址失败：%s" % exc)
 
 
 def _tv_candidates() -> list:
-    """唯一来源：OCS 公网注册表（缓存 60 秒）。查不到就返回 []，等下一轮。"""
-    public = _fetch_public_tv_registry()
-    return _dedupe_hosts(["%s:%d" % (t["ip"], int(t["port"])) for t in public])
+    """候选电视地址，去重后按优先级排。"""
+    out = []
+    for host in _TV_HOSTS_ENV:
+        out.append(host)
+    out.extend(_load_saved_tvs())
+    with _TV_REGISTRY_LOCK:
+        for ip, rec in list(_TV_REGISTRY.items()):
+            if time.time() - rec.get("at", 0) > _TV_TTL:
+                continue
+            out.append("%s:%s" % (ip, rec.get("port") or _TV_PORT_DEFAULT))
+    seen, unique = set(), []
+    for h in out:
+        if h and h not in seen:
+            seen.add(h)
+            unique.append(h)
+    return unique
 
 
 def _probe_one(ip: str, port: int) -> Optional[dict]:
@@ -5847,11 +5293,15 @@ def _discover_tv(force: bool = False) -> Optional[dict]:
                             break
             except Exception as exc:
                 log_line("[cast] 探测电视失败：%s" % exc)
+        if found:
+            _save_tv("%s:%d" % (found["ip"], found["port"]))
+        if not found:
+            # 已知地址全不通：大概率是电视换了 IP，扫网段兜底
+            found = _scan_lan_for_tv()
+            if found:
+                _save_tv("%s:%d" % (found["ip"], found["port"]))
         _TV_PROBE_CACHE["at"] = time.time()
         _TV_PROBE_CACHE["tv"] = found
-        if found:
-            _TV_LAST_OK["at"] = _TV_PROBE_CACHE["at"]
-            _TV_LAST_OK["tv"] = dict(found)
         return found
 
 
@@ -5876,16 +5326,6 @@ def _kick_tv_probe() -> None:
             _TV_PROBE_BG["running"] = False
 
     threading.Thread(target=_run, name="tv-probe", daemon=True).start()
-
-
-def _cached_tv() -> Optional[dict]:
-    """æŽ¢æµ‹ç¼“å­˜è¿‡æœŸæ—¶ï¼Œæœ€è¿‘ 20 ç§’å†…æˆåŠŸè¿‡çš„ç»“æžœä»ç„¶ç®—åœ¨çº¿ï¼ˆåŽå°æ­£åœ¨é‡æŽ¢ï¼‰ã€‚"""
-    if time.time() - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL:
-        return _TV_PROBE_CACHE["tv"]
-    last = _TV_LAST_OK
-    if last["tv"] and time.time() - last["at"] < 20.0:
-        return last["tv"]
-    return None
 
 def _push_ctl(tv: dict, pos: float, paused: bool, rate: float) -> bool:
     """把「进度 / 播放暂停 / 倍速」同步给电视。投屏进行中每 0.5 秒一次；失败就算了，下一拍再来。"""
@@ -5936,43 +5376,6 @@ def _push_open_wireless_display(tv: dict) -> dict:
     return data
 
 
-def _push_stop(tv: dict) -> bool:
-    """停止电视上的投屏播放；电视没接住就算了。"""
-    url = "http://%s:%d/stop" % (tv["ip"], int(tv["port"]))
-    req = urllib_request.Request(url, data=b"", method="POST")
-    try:
-        with urllib_request.urlopen(req, timeout=3) as resp:
-            return 200 <= resp.status < 300
-    except Exception:
-        return False
-
-
-def _same_lan(ip: str, base: str) -> bool:
-    """ip 与 base 的 host 是否同一 /24（家用网段足够；不做扫描）。"""
-    host = urllib_parse.urlparse(base).hostname or ""
-    try:
-        a = ipaddress.ip_address(ip)
-        b = ipaddress.ip_address(host)
-        if a.version != b.version:
-            return False
-        return a in ipaddress.ip_network("%s/24" % host, strict=False)
-    except ValueError:
-        return False
-
-
-def _tv_play_base(tv: dict) -> str:
-    """电视拉流用的 base：同网段强制 LAN，跨网段才回退公网。
-
-    公网入口对「起点>0」的 Range 按偏移线性等待，moov 在尾部的 MP4 会被拖到
-    几十秒才出第一帧；电视和 OCS 在同一内网时没有理由绕公网。
-    """
-    lan = _read_lan_base()
-    ip = str((tv or {}).get("ip") or "")
-    if lan and ip and _same_lan(ip, lan):
-        return lan
-    return url_head
-
-
 def _push_play(tv: dict, name: str, seq: int, base: str) -> bool:
     """把播放指令直接 POST 到电视的常驻端口。
 
@@ -5998,11 +5401,7 @@ async def cast_current():
     global _CAST_LAST_SEEN
     with _CAST_LOCK:
         _CAST_LAST_SEEN = time.time()
-        snap = dict(_CAST_STATE)
-        snap["file"] = snap.get("file") or ""
-        # 电视自己轮询时也告诉它拉流 base（同网段 LAN），老 App 会忽略这个字段
-        snap["base"] = _tv_play_base(_cached_tv() or {})
-        return JSONResponse(snap)
+        return JSONResponse(dict(_CAST_STATE))
 
 
 @app.get("/api/cast/wait")
@@ -6015,7 +5414,6 @@ async def cast_wait(timeout: float = 25.0):
     with _CAST_LOCK:
         _CAST_LAST_SEEN = time.time()
         snap = dict(_CAST_STATE)
-    snap["base"] = _tv_play_base(_cached_tv() or {})
     try:
         if snap.get("file"):
             return JSONResponse(dict({"type": "cast"}, **snap))
@@ -6063,61 +5461,22 @@ async def cast_status():
         seq = _CAST_STATE["seq"]
         acked = _CAST_ACK
     # 非阻塞：只读缓存，过期就丢后台探测（见 _kick_tv_probe），避免页面卡十几秒
-    tv = _cached_tv()
+    tv = _TV_PROBE_CACHE["tv"] if time.time() - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL else None
     _kick_tv_probe()
     polled = bool(seen) and (time.time() - seen) < 10
-    online = bool(_TV_WS) or polled or bool(tv)
-    if not online and _server_name() != "ocs":
-        remote = await asyncio.to_thread(_forward_ocs, "/api/cast/status", None)
-        if isinstance(remote, dict) and remote.get("tv_online"):
-            remote["forwarded_to_ocs"] = True
-            return JSONResponse(remote)
-    return JSONResponse({"tv_online": online, "seq": seq, "acked": acked,
+    return JSONResponse({"tv_online": bool(_TV_WS) or polled or bool(tv), "seq": seq, "acked": acked,
                          "age": round(time.time() - seen, 1) if seen else None,
                          "tv_ip": tv["ip"] if tv else None,
                          "tv_ver": tv["ver"] if tv else None,
                          "push": bool(tv)})
 
 
-def _prune_tv_registry(now=None) -> bool:
-    """清掉超过 TTL 的记录；返回是否有变化，供调用方决定要不要同步落盘。"""
-    now = now or time.time()
-    changed = False
-    with _TV_REGISTRY_LOCK:
-        for key, rec in list(_TV_REGISTRY.items()):
-            seen_at = rec.get("last_seen") or rec.get("at") or 0
-            if now - seen_at > _TV_TTL:
-                _TV_REGISTRY.pop(key, None)
-                changed = True
-    return changed
-
-
-def _tv_registry_snapshot() -> list:
-    _ensure_tv_registry_loaded()
-    now = time.time()
-    if _prune_tv_registry(now):
-        _tv_registry_persist()
-    out = []
-    with _TV_REGISTRY_LOCK:
-        for key, rec in list(_TV_REGISTRY.items()):
-            seen_at = rec.get("last_seen") or rec.get("at") or 0
-            age = max(0.0, now - seen_at)
-            out.append({
-                "ip": rec.get("ip") or key.split(":")[0],
-                "port": int(rec.get("port") or _TV_PORT_DEFAULT),
-                "name": rec.get("name") or "",
-                "ver": rec.get("ver") or "",
-                "last_seen": datetime.fromtimestamp(seen_at).isoformat(timespec="seconds"),
-                "last_seen_ts": round(seen_at, 3),
-                "age_sec": int(age),
-            })
-    out.sort(key=lambda r: r["age_sec"])
-    return out
-
-
 @app.post("/api/tv/announce")
 async def tv_announce(request: Request):
-    """电视 App 向 OCS 公网固定地址报到：{"ip","port","name","ver"}，5 分钟一次。"""
+    """电视端（可选的）报到：{"ip": "...", "port": 18099, "name": "..."}。
+
+    新版本只在启动时报一次，用来让服务器记住地址；之后服务器自己探测，
+    不需要电视定时汇报。老版本（<=1.5）仍然每 10 秒上报，这里照收。"""
     try:
         body = await request.json()
     except Exception:
@@ -6125,98 +5484,27 @@ async def tv_announce(request: Request):
     if not isinstance(body, dict):
         body = {}
     ip = str(body.get("ip") or "").strip()
-    if not _valid_tv_ip(ip):
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
         return JSONResponse({"ok": False, "error": "bad ip"}, status_code=400)
     try:
         port = int(body.get("port") or _TV_PORT_DEFAULT)
     except (TypeError, ValueError):
         port = _TV_PORT_DEFAULT
-    if not (1 <= port <= 65535):
-        port = _TV_PORT_DEFAULT
     name = str(body.get("name") or "")[:64]
-    ver = str(body.get("ver") or "")[:32]
-    now = time.time()
-    key = "%s:%d" % (ip, port)
-    _ensure_tv_registry_loaded()
     with _TV_REGISTRY_LOCK:
-        _TV_REGISTRY[key] = {"ip": ip, "port": port, "name": name, "ver": ver, "last_seen": now}
-        for k, rec in list(_TV_REGISTRY.items()):
-            if now - (rec.get("last_seen") or rec.get("at") or 0) > _TV_TTL:
-                _TV_REGISTRY.pop(k, None)
-    # 先落盘再响应：电视下一次心跳在 5 分钟后，重启窗口里只能靠这份文件
-    _tv_registry_persist()
-    # 公网实例自己收到报到：立刻让本机 registry 缓存失效，presence 不必等 60 秒
-    with _TV_PUBLIC_LOCK:
-        _TV_PUBLIC_CACHE["at"] = 0.0
-    log_line("[cast] 电视报到 %s（%s / %s）" % (key, name or "?", ver or "?"))
-    return JSONResponse({"ok": True,
-                         "registered": {"ip": ip, "port": port, "name": name, "ver": ver},
-                         "registry": _TV_REGISTRY_URL, "ttl_sec": int(_TV_TTL)})
-
-
-@app.post("/api/servers/announce")
-async def server_announce(request: Request):
-    """服务端上报自己的内网/公网地址：{name, lan_base, public_base, version, at}。"""
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    if not isinstance(body, dict):
-        body = {}
-    name = str(body.get("name") or "").strip()[:64]
-    if not name:
-        return JSONResponse({"ok": False, "error": "bad name"}, status_code=400)
-    lan_base = str(body.get("lan_base") or "").strip()[:200]
-    public_base = str(body.get("public_base") or "").strip()[:200]
-    version = str(body.get("version") or "")[:32]
-    at = str(body.get("at") or "")[:64]
-    now = time.time()
-    with _SERVER_REGISTRY_LOCK:
-        _SERVER_REGISTRY[name] = {"name": name, "lan_base": lan_base, "public_base": public_base,
-                                  "version": version, "at": at, "last_seen": now}
-        for k, rec in list(_SERVER_REGISTRY.items()):
-            if now - (rec.get("last_seen") or 0) > _SERVER_TTL:
-                _SERVER_REGISTRY.pop(k, None)
-    with _SERVER_CACHE_LOCK:
-        _SERVER_CACHE["at"] = 0.0
-    log_line("[servers] 报到 %s lan=%s public=%s" % (name, lan_base or "-", public_base or "-"))
-    return JSONResponse({"ok": True,
-                         "registered": {"name": name, "lan_base": lan_base,
-                                        "public_base": public_base, "version": version},
-                         "ttl_sec": int(_SERVER_TTL)})
-
-
-@app.get("/api/servers")
-async def servers_list():
-    """公网服务端注册表：所有实例从这里读自己/别人的内网地址（客户端缓存 60 秒）。"""
-    servers = _server_registry_snapshot()
-    return JSONResponse({"ok": True, "servers": servers, "count": len(servers),
-                         "ttl_sec": int(_SERVER_TTL), "server": url_head})
-
-
-@app.get("/api/tv/registry")
-async def tv_registry():
-    """公网电视注册表：所有 OCS 服务端拉这个接口拿电视 IP（客户端缓存 60 秒）。"""
-    tvs = _tv_registry_snapshot()
-    return JSONResponse({"ok": True, "tvs": tvs, "count": len(tvs),
-                         "ttl_sec": int(_TV_TTL), "server": url_head})
+        _TV_REGISTRY[ip] = {"port": port, "name": name, "at": time.time()}
+    _save_tv("%s:%d" % (ip, port))
+    return JSONResponse({"ok": True, "base": url_head})
 
 
 @app.get("/api/tv/presence")
 async def tv_presence():
-    """电视的探测结果 + 公网/本地注册表 + 候选地址（调试用）。"""
+    """电视的探测结果 + 候选地址（调试用）。"""
     # 非阻塞：只读缓存，过期就丢后台探测（见 _kick_tv_probe），避免页面卡十几秒
-    tv = _cached_tv()
+    tv = _TV_PROBE_CACHE["tv"] if time.time() - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL else None
     _kick_tv_probe()
-    candidates = await asyncio.to_thread(_tv_candidates)
-    public = await asyncio.to_thread(_fetch_public_tv_registry)
-    if not tv and public:
-        rec = public[0]
-        tv = {"ip": rec.get("ip"), "port": rec.get("port") or _TV_PORT_DEFAULT,
-              "name": rec.get("name") or "", "ver": rec.get("ver") or "",
-              "source": "public_registry"}
-    return JSONResponse({"tv": tv, "candidates": candidates, "registry": _tv_registry_snapshot(), "public_registry": public,
-                         "registry_url": _TV_REGISTRY_URL, "server": url_head})
+    return JSONResponse({"tv": tv, "candidates": _tv_candidates(),
+                         "saved": _load_saved_tvs(), "server": url_head})
 
 
 @app.post("/api/cast/ack")
@@ -6257,24 +5545,15 @@ async def cast_play(request: Request):
         _CAST_STATE["at"] = time.time()
         state = dict(_CAST_STATE)
         state["acked"] = _CAST_ACK
-    _cast_broadcast({"type": "cast", "seq": state["seq"], "file": state["file"] or ""})
+    _cast_broadcast({"type": "cast", "seq": state["seq"], "file": state["file"]})
     # 探到电视就直接推过去（不用等它轮询，也不要求它连的是本机）；探不到就走原来的轮询通道。
     tv = await asyncio.to_thread(_discover_tv, True)
     pushed = False
     if tv and name:
-        pushed = await asyncio.to_thread(_push_play, tv, name, state["seq"], _tv_play_base(tv))
-    elif tv and not name:
-        # 停止投屏也要主动推 /stop；只靠电视轮询的话，电视没连 WS 时会一直播
-        pushed = await asyncio.to_thread(_push_stop, tv)
+        pushed = await asyncio.to_thread(_push_play, tv, name, state["seq"], url_head)
     state["pushed"] = pushed
     state["tv_ip"] = tv["ip"] if tv else None
     log_line("[cast] " + ("停止" if not name else name) + (" → 推送 %s" % tv["ip"] if pushed else ""))
-    if not pushed and _server_name() != "ocs":
-        remote = await asyncio.to_thread(_forward_ocs, "/api/cast", {"file": name})
-        if isinstance(remote, dict) and remote.get("seq") is not None:
-            remote["forwarded_to_ocs"] = True
-            log_line("[cast] 已转发 OCS：%s" % (name or "停止"))
-            return JSONResponse(remote)
     return JSONResponse(state)
 
 
@@ -6312,14 +5591,8 @@ async def cast_ctl(request: Request):
         _CAST_STATE["rate"] = rate
     _cast_broadcast({"type": "ctl", "pos": pos, "paused": paused, "rate": rate})
     # 非阻塞：只读缓存，过期就丢后台探测（见 _kick_tv_probe），避免页面卡十几秒
-    tv = _cached_tv()
+    tv = _TV_PROBE_CACHE["tv"] if time.time() - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL else None
     _kick_tv_probe()
-    if not tv and _server_name() != "ocs":
-        remote = await asyncio.to_thread(_forward_ocs, "/api/cast/ctl",
-                                         {"pos": pos, "paused": paused, "rate": rate})
-        if isinstance(remote, dict):
-            remote["forwarded_to_ocs"] = True
-            return JSONResponse(remote)
     if not tv:
         return JSONResponse({"ok": False, "error": "no tv"}, status_code=503)
     ok = await asyncio.to_thread(_push_ctl, tv, pos, paused, rate)

@@ -50,8 +50,6 @@ python3 -m pip install -q --break-system-packages -r requirements.txt >> logs/pi
 # 页面里的接口主机候选：第一项必须是**手机/电视也能访问的地址**。
 # 原来是 http://localhost:19082，手机打开时会连到手机自己 → ERR_ADDRESS_UNREACHABLE。
 export SITE_NAME="ocs"
-export OCS_SERVER_NAME="ocs"
-export OCS_PUBLIC_BASE="https://ocs.dimond.top"
 # 内网地址只读宿主机任务每分钟更新的 lan_base.txt；不再写死 192.168.0.209
 LAN_BASE="$(cat "$PROJECT_DIR/lan_base.txt" 2>/dev/null | tr -d '\r\n')"
 export OCS_LOCAL_BASE="${LAN_BASE:-}"
