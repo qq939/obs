@@ -2719,9 +2719,161 @@ async def homepage(request: Request, sort: str = Query("time")):
                 }
             }
 
+            // 公告栏粘贴：统一走 append（不覆盖、不按光标插入），手机长按粘贴与
+            // 桌面 Ctrl+V 都落到这里；读不到 clipboardData 时再用异步剪贴板兜底。
+            function appendNoticeText(text) {
+                var el = document.getElementById('notice-content');
+                if (!el) return false;
+                var add = String(text == null ? '' : text);
+                if (!add) return false;
+                el.value = (el.value || '') + add;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                try {
+                    el.focus();
+                    el.setSelectionRange(el.value.length, el.value.length);
+                } catch (e) {}
+                var st = document.getElementById('formUploadStatus');
+                if (st) {
+                    st.textContent = '已追加粘贴内容';
+                    setTimeout(function () { st.textContent = ''; }, 1500);
+                }
+                return true;
+            }
+
+            function pasteClipboardIntoNotice() {
+                var st = document.getElementById('formUploadStatus');
+                if (!(navigator.clipboard && navigator.clipboard.readText)) {
+                    if (st) {
+                        st.textContent = '浏览器不支持读取剪贴板，请长按输入框选择粘贴';
+                        setTimeout(function () { st.textContent = ''; }, 2500);
+                    }
+                    return;
+                }
+                navigator.clipboard.readText().then(function (t) {
+                    if (!appendNoticeText(t) && st) {
+                        st.textContent = '剪贴板为空';
+                        setTimeout(function () { st.textContent = ''; }, 1500);
+                    }
+                }).catch(function () {
+                    if (st) {
+                        st.textContent = '未授权读取剪贴板，请长按输入框选择粘贴';
+                        setTimeout(function () { st.textContent = ''; }, 2500);
+                    }
+                });
+            }
+
             // Notice Board Logic
             document.addEventListener('DOMContentLoaded', () => {
                 const noticeArea = document.getElementById('notice-content');
+                // 公告栏粘贴超链接/磁力：文字照常粘进去，同时弹下载确认
+                if (noticeArea && !noticeArea.__noticePasteBound) {
+                    noticeArea.__noticePasteBound = true;
+                    // 手机 Chrome：软键盘常常不发 ctrlKey，textarea 自身监听兜底
+                    if (!noticeArea.__noticeKeysV2) {
+                        noticeArea.__noticeKeysV2 = true;
+                        noticeArea.addEventListener('keydown', function (ev) {
+                            if (!(ev.ctrlKey || ev.metaKey)) return;
+                            var k = (ev.key || '').toLowerCase();
+                            if (k === 'x') {
+                                ev.preventDefault();
+                                if (typeof resetNotice === 'function') resetNotice();
+                                else noticeArea.value = '';
+                            } else if (k === 'c') {
+                                var sel = String(window.getSelection() || '');
+                                if (sel.trim()) return;
+                                ev.preventDefault();
+                                var text = noticeArea.value || '';
+                                if (navigator.clipboard && navigator.clipboard.writeText) {
+                                    navigator.clipboard.writeText(text).catch(function () {});
+                                }
+                            } else if (k === 'v') {
+                                // Ctrl+V：不阻止默认，优先让 paste 事件带 clipboardData；
+                                // 手机 Chrome / CDP 不发带数据的 paste 时，250ms 后读剪贴板兜底。
+                                noticeArea.__ctrlVPending = Date.now();
+                                setTimeout(function () {
+                                    if (noticeArea.__ctrlVPending) {
+                                        noticeArea.__ctrlVPending = 0;
+                                        pasteClipboardIntoNotice();
+                                    }
+                                }, 250);
+                            }
+                        });
+                    }
+                    // Ctrl+C：没有选中文字时直接复制公告栏
+                    if (!noticeArea.__noticeCopyBound) {
+                        noticeArea.__noticeCopyBound = true;
+                        noticeArea.__noticeCutBound = true;
+                        document.addEventListener('keydown', function (ev) {
+                            if (ev.defaultPrevented) return;
+                            var key = (ev.key || '').toLowerCase();
+                            if (!(ev.ctrlKey || ev.metaKey)) return;
+                            if (key === 'x') {
+                                // Ctrl+X：清空公告栏（等同右上角 x）
+                                var t2 = ev.target || {};
+                                var inNotice2 = (t2 === noticeArea);
+                                if (!inNotice2 && (t2.tagName === 'TEXTAREA' || t2.tagName === 'INPUT' || t2.isContentEditable)) return;
+                                ev.preventDefault();
+                                if (typeof resetNotice === 'function') { resetNotice(); }
+                                else { noticeArea.value = ''; }
+                                var el2 = document.getElementById('formUploadStatus');
+                                if (el2) { el2.textContent = '公告栏已清空'; setTimeout(function () { el2.textContent = ''; }, 1500); }
+                                return;
+                            }
+                            if (key !== 'c') return;
+                            var t = ev.target || {};
+                            var inNotice = (t === noticeArea);
+                            if (!inNotice && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable)) return;
+                            var sel = (window.getSelection && String(window.getSelection())) || '';
+                            if (sel.trim()) return;   // 有选中文字就走浏览器默认复制
+                            var text = (noticeArea.value || '').trim();
+                            if (!text) return;
+                            ev.preventDefault();
+                            var done = function () {
+                                var el = document.getElementById('formUploadStatus');
+                                if (el) { el.textContent = '已复制公告栏内容'; setTimeout(function () { el.textContent = ''; }, 1500); }
+                            };
+                            if (navigator.clipboard && navigator.clipboard.writeText) {
+                                navigator.clipboard.writeText(text).then(done).catch(function () {});
+                            } else {
+                                var ta = document.createElement('textarea');
+                                ta.value = text; document.body.appendChild(ta); ta.select();
+                                try { document.execCommand('copy'); done(); } catch (e) {}
+                                document.body.removeChild(ta);
+                            }
+                        });
+                    }
+                    noticeArea.addEventListener('paste', function (ev) {
+                        var cb = ev.clipboardData || window.clipboardData;
+                        var t = '';
+                        if (cb) {
+                            try { t = cb.getData('text/plain') || ''; } catch (err) { t = ''; }
+                        }
+                        // paste 事件到了：取消 Ctrl+V 的兜底，避免追加两次
+                        noticeArea.__ctrlVPending = 0;
+                        if (!t) {
+                            // 文件粘贴交给页面级上传处理，避免误报“剪贴板为空”
+                            if (cb && cb.items) {
+                                for (var i = 0; i < cb.items.length; i++) {
+                                    if (cb.items[i] && cb.items[i].kind === 'file') return;
+                                }
+                            }
+                            if (cb && cb.files && cb.files.length) return;
+                            // 手机 Chrome 有时 paste 事件里没有 clipboardData，改用异步读取
+                            ev.preventDefault();
+                            pasteClipboardIntoNotice();
+                            return;
+                        }
+                        // 统一 append：不按光标插入、不覆盖原公告
+                        ev.preventDefault();
+                        appendNoticeText(t);
+                        var mm = t.match(/magnet:\?[^\s"']+/i);
+                        var uu = mm ? null : t.match(/https?:\/\/[^\s"'<>]+/i);
+                        var link = mm ? mm[0] : (uu ? uu[0] : '');
+                        if (link && typeof showLinkConfirm === 'function') {
+                            setTimeout(function () { showLinkConfirm(link); }, 0);
+                        }
+                    }, true);
+                }
                 const statusIndicator = document.getElementById('ws-status-indicator');
                 
                 // WebSocket connection
