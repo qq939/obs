@@ -158,6 +158,18 @@ HLS_SEGMENT_BYTES = 4 * 1024 * 1024
 # HLS_TIMEOUT_SECONDS: 单个视频生成 HLS 的超时（大文件 remux 较慢）
 #   使用位置：generate_hls 的 asyncio.wait_for
 HLS_TIMEOUT_SECONDS = 600
+# ---------------------------------------------------------------------------
+# faststart 缓存（公网入口的 Range 起播兜底）
+# ---------------------------------------------------------------------------
+# 背景：手机视频多为 moov 在文件末尾的普通 MP4。公网入口对「起点>0」的 Range
+#   要按字节偏移线性等待，浏览器为了拿 moov 必须先取文件尾部，于是停在 readyState=0。
+#   这里用 ffmpeg -c copy 生成 moov 前置副本，/obs 优先返回副本；原文件不动，
+#   副本缺失/源文件 size+mtime 变化时回退原文件并后台重建。
+#   FASTSTART_DIRNAME: 缓存目录名（位于 UPLOAD_DIR 下，点开头不会出现在列表里）
+#   FASTSTART_TIMEOUT: 单个文件 remux 超时（-c copy，只受磁盘 IO 限制）
+FASTSTART_DIRNAME = os.environ.get("FASTSTART_DIRNAME", ".faststart")
+FASTSTART_EXTS = (".mp4", ".m4v", ".mov")
+FASTSTART_TIMEOUT = int(os.environ.get("FASTSTART_TIMEOUT", "1800"))
 # 每日定时任务时段（Asia/Shanghai，无夏令时）；可用环境变量覆盖
 #   使用位置：hls_cron_key / hls_cron_tick / /hls/cron
 # 默认关闭：只有用户在页面里打开「每日 HLS 分片任务」才会跑（状态存 logs/hls_cron.json）
@@ -5164,6 +5176,154 @@ async def subs_file(filename: str, request: Request):
     return FileResponse(path, media_type="text/vtt; charset=utf-8")
 
 
+def get_faststart_dir() -> str:
+    return os.path.join(get_upload_dir(), FASTSTART_DIRNAME)
+
+
+def _faststart_rel(src_path: str) -> Optional[str]:
+    """源文件相对 UPLOAD_DIR 的路径；不在上传目录内返回 None。"""
+    try:
+        rel = os.path.relpath(src_path, get_upload_dir())
+    except ValueError:
+        return None
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+        return None
+    return rel
+
+
+def faststart_cache_path(src_path: str) -> Optional[str]:
+    """返回校验通过的 faststart 副本路径；没有/源文件变化返回 None（调用方回退原文件）。"""
+    if os.path.splitext(src_path)[1].lower() not in FASTSTART_EXTS:
+        return None
+    rel = _faststart_rel(src_path)
+    if not rel:
+        return None
+    dst = os.path.join(get_faststart_dir(), rel)
+    meta_path = dst + ".meta.json"
+    try:
+        if not (os.path.isfile(dst) and os.path.getsize(dst) > 0):
+            return None
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        st = os.stat(src_path)
+        if int(meta.get("size") or -1) != st.st_size:
+            return None
+        # 允许 3 位小数的 mtime 序列化误差，但不允许源文件实际变化
+        if abs(float(meta.get("mtime") or 0.0) - st.st_mtime) > 0.01:
+            return None
+        return dst
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+_FASTSTART_BUILD_LOCK = threading.Lock()
+_FASTSTART_BUILDING: "set[str]" = set()
+_FASTSTART_BUILDING_LOCK = threading.Lock()
+
+
+def build_faststart_cache(src_path: str) -> dict:
+    """生成 moov 前置副本（-c copy，不覆盖原文件）；返回 {ok, name, path|error}。"""
+    name = os.path.basename(src_path)
+    ext = os.path.splitext(src_path)[1].lower()
+    if ext not in FASTSTART_EXTS:
+        return {"ok": False, "name": name, "error": "not mp4"}
+    rel = _faststart_rel(src_path)
+    if not rel:
+        return {"ok": False, "name": name, "error": "outside upload dir"}
+    dst = os.path.join(get_faststart_dir(), rel)
+    try:
+        os.makedirs(os.path.dirname(dst) or get_faststart_dir(), exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "name": name, "error": "mkdir: %s" % exc}
+    tmp = dst + ".tmp.%d" % os.getpid()
+    ffmpeg = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg") or "ffmpeg"
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", src_path,
+           "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmp]
+    try:
+        # 同一进程只跑一个 remux，避免大文件并发读把磁盘打满，也避免共用临时文件名
+        with _FASTSTART_BUILD_LOCK:
+            st_before = os.stat(src_path)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=FASTSTART_TIMEOUT)
+            if proc.returncode != 0:
+                raise RuntimeError((proc.stderr or "").strip()[:300] or ("ffmpeg rc=%d" % proc.returncode))
+            st_after = os.stat(src_path)
+            if (st_after.st_size, st_after.st_mtime) != (st_before.st_size, st_before.st_mtime):
+                raise RuntimeError("source changed during remux")
+            os.replace(tmp, dst)
+            meta_tmp = dst + ".meta.json.tmp.%d" % os.getpid()
+            with open(meta_tmp, "w", encoding="utf-8") as f:
+                json.dump({"size": st_before.st_size, "mtime": round(st_before.st_mtime, 3),
+                           "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                           "src": rel}, f, ensure_ascii=False)
+            os.replace(meta_tmp, dst + ".meta.json")
+        log_line("[faststart] 已生成 %s（%d 字节）" % (rel, os.path.getsize(dst)))
+        return {"ok": True, "name": name, "path": dst, "size": os.path.getsize(dst)}
+    except Exception as exc:
+        for path in (tmp, dst + ".meta.json.tmp.%d" % os.getpid()):
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+        log_line("[faststart] 生成失败 %s：%s" % (rel, exc))
+        return {"ok": False, "name": name, "error": str(exc)}
+
+
+def _kick_faststart_build(src_path: str) -> bool:
+    """缺缓存时丢后台 remux，不阻塞当前 /obs 请求；同一文件只排队一次。"""
+    rel = _faststart_rel(src_path)
+    if not rel:
+        return False
+    with _FASTSTART_BUILDING_LOCK:
+        if rel in _FASTSTART_BUILDING:
+            return False
+        _FASTSTART_BUILDING.add(rel)
+
+    def _run():
+        try:
+            if not faststart_cache_path(src_path):
+                build_faststart_cache(src_path)
+        except Exception as exc:
+            log_line("[faststart] 后台生成异常 %s：%s" % (rel, exc))
+        finally:
+            with _FASTSTART_BUILDING_LOCK:
+                _FASTSTART_BUILDING.discard(rel)
+
+    threading.Thread(target=_run, name="faststart-build", daemon=True).start()
+    return True
+
+
+@app.post("/api/video/faststart")
+async def api_video_faststart(request: Request):
+    """生成 faststart 缓存副本：body {"name": "x.mp4"} 或 {"all": true}。
+
+    串行处理（-c copy 只吃 IO），已存在且校验通过的直接跳过，可重复调用。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if body.get("all"):
+        names = [v.get("name") for v in await asyncio.to_thread(list_video_files)]
+    else:
+        names = [str(body.get("name") or "").strip()]
+    results = []
+    for n in names:
+        if not n:
+            continue
+        src = os.path.join(get_upload_dir(), n)
+        if not os.path.isfile(src):
+            results.append({"ok": False, "name": n, "error": "not found"})
+            continue
+        if faststart_cache_path(src):
+            results.append({"ok": True, "name": n, "cached": True})
+            continue
+        results.append(await asyncio.to_thread(build_faststart_cache, src))
+    return JSONResponse({"ok": all(r.get("ok") for r in results), "results": results})
+
+
 @app.get("/obs/{filename:path}")
 async def obs_file(filename: str, request: Request):
     """访问 obs 目录下的文件。
@@ -5172,23 +5332,34 @@ async def obs_file(filename: str, request: Request):
     只回 200 整文件时（uvicorn 直连、前面没有 nginx 的部署）会一直卡在 0:00。"""
     upload_dir = getattr(app.state, "upload_dir", get_upload_dir())
     file_path = os.path.join(upload_dir, unquote(filename))
-    if not os.path.exists(file_path):
+    if not os.path.isfile(file_path):
         raise HTTPException(status_code=404, detail="File not found")
 
-    size = os.path.getsize(file_path)
+    # 优先返回 moov 前置的 faststart 副本：公网入口对非 0 偏移 Range 很慢，
+    # 原文件（moov 在尾部）会让浏览器/电视一直卡在 0:00。副本缺失时回退原文件，
+    # 并丢后台 remux；下一次请求即可命中副本。
+    served_path = faststart_cache_path(file_path)
+    cache_state = "hit"
+    if not served_path:
+        served_path = file_path
+        cache_state = "building" if _kick_faststart_build(file_path) else "miss"
+
+    size = os.path.getsize(served_path)
     media_type = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+    cache_header = {"X-Faststart": cache_state}
     range_header = request.headers.get("range")
     span = _parse_byte_range(range_header, size) if range_header else None
 
     if span is None:
-        resp = FileResponse(file_path, media_type=media_type)
+        resp = FileResponse(served_path, media_type=media_type)
         resp.headers["Accept-Ranges"] = "bytes"
+        resp.headers.update(cache_header)
         return resp
 
     start, end = span
 
     async def _iter():
-        async with aiofiles.open(file_path, "rb") as f:
+        async with aiofiles.open(served_path, "rb") as f:
             await f.seek(start)
             remaining = end - start + 1
             while remaining > 0:
@@ -5203,6 +5374,7 @@ async def obs_file(filename: str, request: Request):
         "Content-Length": str(end - start + 1),
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-store",
+        "X-Faststart": cache_state,
     })
 
 @app.get("/videos")
@@ -5281,8 +5453,9 @@ async def tv_ws(ws: WebSocket):
     _TV_WS.add(ws)
     ip = ws.client.host if ws.client else ""
     _CAST_LAST_SEEN = time.time()
-    _TV_PROBE_CACHE["at"] = time.time()
-    _TV_PROBE_CACHE["tv"] = {"ip": ip, "port": 18099, "name": "ws", "ver": "ws"}
+    # WS 的 client.host 可能是反代/网关地址，不能当作电视身份；WS 只用于判断在线，
+    # tv_ip/tv_ver 仍由真实 probe/push/announce 提供。
+    _kick_tv_probe()
     log_line("[cast] 电视 WebSocket 已连接：%s" % ip)
     try:
         with _CAST_LOCK:
@@ -5323,6 +5496,36 @@ _TV_PROBE_TTL = 3.0                     # 探测结果缓存：网页 5 秒一�
 _TV_PROBE_TIMEOUT = 0.6
 _TV_PROBE_CACHE = {"at": 0.0, "tv": None}
 _TV_PROBE_LOCK = threading.Lock()
+# 最近一次成功 probe/push 的电视：/api/cast/status 与 /api/cast/ctl 用它兜底，
+# 避免一次探测失败就清空 tv_ip/tv_ver、让 ctl 误报 503。掉线由 tv_online 单独判断。
+_TV_LAST_GOOD = {"at": 0.0, "tv": None}
+_TV_LAST_GOOD_TTL = 900.0
+_TV_ONLINE_GRACE = 300.0            # 最近成功 5 分钟内仍算在线（TV 每 5 分钟心跳），避免 probe 偶发失败让 tv_online 抖动
+
+
+def _remember_tv(tv: Optional[dict]) -> None:
+    """记录一次成功接触到的电视（probe/push/announce），供 status/ctl 兜底。"""
+    if not isinstance(tv, dict) or not tv.get("ip"):
+        return
+    now = time.time()
+    row = dict(tv)
+    with _TV_PROBE_LOCK:
+        _TV_PROBE_CACHE["at"] = now
+        _TV_PROBE_CACHE["tv"] = dict(row)
+        _TV_LAST_GOOD["at"] = now
+        _TV_LAST_GOOD["tv"] = dict(row)
+
+
+def _tv_cache_view():
+    """只读缓存快照：(本次探测有效的 tv, 最近成功 tv, 最近成功年龄秒)。"""
+    now = time.time()
+    with _TV_PROBE_LOCK:
+        fresh = _TV_PROBE_CACHE["tv"]
+        fresh = dict(fresh) if fresh and now - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL else None
+        good = _TV_LAST_GOOD["tv"]
+        age = now - _TV_LAST_GOOD["at"] if good else None
+        good = dict(good) if good and age <= _TV_LAST_GOOD_TTL else None
+    return fresh, good, (round(age, 1) if good and age is not None else None)
 
 
 def _valid_tv_ip(ip: str) -> bool:
@@ -5394,6 +5597,18 @@ def _tv_registry_load_from_disk() -> int:
     log_line("[cast] 已从磁盘加载电视注册表 %d 条（TTL %ds）：%s" % (
         len(loaded), int(_TV_TTL),
         ", ".join("%s:%s" % (r["ip"], r["port"]) for r in loaded.values()) or "-"))
+    # 磁盘里的 TV 是最近一次成功报到：启动后先作为 last-known 电视，
+    # 避免 status 在第一次 probe 完成前 tv_ip/tv_ver 为 null。
+    if loaded:
+        newest = max(loaded.values(), key=lambda r: r.get("last_seen") or 0)
+        if now - (newest.get("last_seen") or 0) <= _TV_LAST_GOOD_TTL:
+            with _TV_PROBE_LOCK:
+                if not _TV_LAST_GOOD["tv"]:
+                    _TV_LAST_GOOD["at"] = newest["last_seen"]
+                    _TV_LAST_GOOD["tv"] = {"ip": newest["ip"], "port": newest["port"],
+                                           "name": newest.get("name") or "",
+                                           "ver": newest.get("ver") or "",
+                                           "source": "registry_disk"}
     return len(loaded)
 
 
@@ -5571,27 +5786,37 @@ def _probe_one(ip: str, port: int) -> Optional[dict]:
 
 
 def _discover_tv(force: bool = False) -> Optional[dict]:
-    """探测电视是否在线（结果缓存 3 秒）。在线返回 {ip,port,name,ver}，否则 None。"""
+    """探测电视是否在线（结果缓存 3 秒）。在线返回 {ip,port,name,ver}，否则 None。
+
+    探测网络操作不持 _TV_PROBE_LOCK，避免一次 4 秒的公网 registry 查询把
+    /api/cast/status 也堵住；失败只更新本次探测缓存，最近成功记录 (_TV_LAST_GOOD) 保留。
+    """
     now = time.time()
     with _TV_PROBE_LOCK:
         if not force and now - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL:
-            return _TV_PROBE_CACHE["tv"]
-        found = None
-        pairs = [p for p in (_split_host(h) for h in _tv_candidates()) if p]
-        if pairs:
-            # 并行探测：候选里可能有不可达网段（比如 192.168.8.x），串行会把接口拖到十几秒，
-            # 页面以为服务挂了。并行后整体耗时≈单次超时。
-            try:
-                with ThreadPoolExecutor(max_workers=min(16, len(pairs))) as pool:
-                    for res in pool.map(lambda p: _probe_one(*p), pairs):
-                        if res:
-                            found = res
-                            break
-            except Exception as exc:
-                log_line("[cast] 探测电视失败：%s" % exc)
-        _TV_PROBE_CACHE["at"] = time.time()
-        _TV_PROBE_CACHE["tv"] = found
-        return found
+            tv = _TV_PROBE_CACHE["tv"]
+            return dict(tv) if tv else None
+    found = None
+    pairs = [p for p in (_split_host(h) for h in _tv_candidates()) if p]
+    if pairs:
+        # 并行探测：候选里可能有不可达网段（比如 192.168.8.x），串行会把接口拖到十几秒，
+        # 页面以为服务挂了。并行后整体耗时≈单次超时。
+        try:
+            with ThreadPoolExecutor(max_workers=min(16, len(pairs))) as pool:
+                for res in pool.map(lambda p: _probe_one(*p), pairs):
+                    if res:
+                        found = res
+                        break
+        except Exception as exc:
+            log_line("[cast] 探测电视失败：%s" % exc)
+    now = time.time()
+    with _TV_PROBE_LOCK:
+        _TV_PROBE_CACHE["at"] = now
+        _TV_PROBE_CACHE["tv"] = dict(found) if found else None
+        if found:
+            _TV_LAST_GOOD["at"] = now
+            _TV_LAST_GOOD["tv"] = dict(found)
+    return found
 
 
 _TV_PROBE_BG = {"running": False}
@@ -5623,7 +5848,10 @@ def _push_ctl(tv: dict, pos: float, paused: bool, rate: float) -> bool:
     req = urllib_request.Request(url, data=b"", method="POST")
     try:
         with urllib_request.urlopen(req, timeout=1.2) as resp:
-            return 200 <= resp.status < 300
+            ok = 200 <= resp.status < 300
+        if ok:
+            _remember_tv(tv)
+        return ok
     except Exception:
         return False
 
@@ -5675,10 +5903,59 @@ def _push_play(tv: dict, name: str, seq: int, base: str) -> bool:
     req = urllib_request.Request(url, data=b"", method="POST")
     try:
         with urllib_request.urlopen(req, timeout=2.5) as resp:
-            return 200 <= resp.status < 300
+            ok = 200 <= resp.status < 300
+        if ok:
+            _remember_tv(tv)
+        return ok
     except Exception as exc:
         log_line("[cast] 推送到 %s 失败：%s" % (tv["ip"], exc))
         return False
+
+
+def _push_stop(tv: dict) -> bool:
+    """让电视停止当前播放（空 file 投屏 = 停止）。"""
+    url = "http://%s:%d/stop" % (tv["ip"], int(tv["port"]))
+    req = urllib_request.Request(url, data=b"", method="POST")
+    try:
+        with urllib_request.urlopen(req, timeout=2.5) as resp:
+            ok = 200 <= resp.status < 300
+        if ok:
+            _remember_tv(tv)
+        return ok
+    except Exception as exc:
+        log_line("[cast] 停止 %s 失败：%s" % (tv["ip"], exc))
+        return False
+
+
+def _tv_state(tv: dict) -> Optional[dict]:
+    """读电视 /state（补发 stop 前确认它还在播同一部，避免误杀别的实例的投屏）。"""
+    try:
+        with urllib_request.urlopen("http://%s:%d/state" % (tv["ip"], int(tv["port"])),
+                                    timeout=0.8) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _stop_retry(tv: dict, stop_seq: int, expected_name: str) -> None:
+    """补发几次 stop：电视的长轮询/直推两条通道可能让迟到的 cast 在 stop 后重新起播。
+
+    只在服务端仍处于「已停止且 seq 未变」、且电视还停在**同一部**视频时补发；
+    用户投了新的文件、或另一台实例投了别的文件，就立即退出，不会误杀下一次投屏。"""
+    for _ in range(8):
+        time.sleep(0.7)
+        with _CAST_LOCK:
+            if _CAST_STATE.get("file") or _CAST_STATE.get("seq") != stop_seq:
+                return
+        st = _tv_state(tv)
+        if isinstance(st, dict):
+            if not st.get("playing"):
+                return
+            cur = str(st.get("name") or "")
+            if expected_name and cur and cur != expected_name:
+                return
+        _push_stop(tv)
 
 
 @app.get("/api/cast/current")
@@ -5749,14 +6026,20 @@ async def cast_status():
         seen = _CAST_LAST_SEEN
         seq = _CAST_STATE["seq"]
         acked = _CAST_ACK
-    # 非阻塞：只读缓存，过期就丢后台探测（见 _kick_tv_probe），避免页面卡十几秒
-    tv = _TV_PROBE_CACHE["tv"] if time.time() - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL else None
+    # 非阻塞：只读缓存。优先本次探测，过期后回退最近一次成功 probe/push 的电视，
+    # 避免探测偶发失败导致 tv_ip/tv_ver 在 null 与真实值之间抖动。
+    fresh_tv, last_tv, last_age = _tv_cache_view()
+    tv = fresh_tv or last_tv
     _kick_tv_probe()
     polled = bool(seen) and (time.time() - seen) < 10
-    return JSONResponse({"tv_online": bool(_TV_WS) or polled or bool(tv), "seq": seq, "acked": acked,
+    online = bool(_TV_WS) or polled or bool(fresh_tv) or (
+        last_age is not None and last_age <= _TV_ONLINE_GRACE)
+    return JSONResponse({"tv_online": online, "seq": seq, "acked": acked,
                          "age": round(time.time() - seen, 1) if seen else None,
                          "tv_ip": tv["ip"] if tv else None,
                          "tv_ver": tv["ver"] if tv else None,
+                         "tv_fresh": bool(fresh_tv),
+                         "tv_age": last_age,
                          "push": bool(tv)})
 
 
@@ -5792,6 +6075,8 @@ async def tv_announce(request: Request):
                 _TV_REGISTRY.pop(k, None)
     # 先落盘再响应：电视下一次心跳在 5 分钟后，重启窗口里只能靠这份文件
     _tv_registry_persist()
+    # 电视主动报到也是一次成功接触：立刻更新 status/ctl 的最近可用电视
+    _remember_tv({"ip": ip, "port": port, "name": name, "ver": ver, "source": "announce"})
     # 公网实例自己收到报到：立刻让本机 registry 缓存失效，presence 不必等 60 秒
     with _TV_PUBLIC_LOCK:
         _TV_PUBLIC_CACHE["at"] = 0.0
@@ -6026,8 +6311,8 @@ async def servers_list():
 @app.get("/api/tv/presence")
 async def tv_presence():
     """电视的探测结果 + 公网注册表 + 候选地址（调试用）。"""
-    # 非阻塞：只读缓存，过期就丢后台探测（见 _kick_tv_probe），避免页面卡十几秒
-    tv = _TV_PROBE_CACHE["tv"] if time.time() - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL else None
+    fresh_tv, last_tv, _ = _tv_cache_view()
+    tv = fresh_tv or last_tv
     _kick_tv_probe()
     public = _fetch_public_tv_registry()
     if not tv and public:
@@ -6073,6 +6358,7 @@ async def cast_play(request: Request):
         body = {}
     name = (body.get("file") or "").strip() if isinstance(body, dict) else ""
     with _CAST_LOCK:
+        prev_file = _CAST_STATE.get("file")
         _CAST_STATE["seq"] += 1
         _CAST_STATE["file"] = name or None
         _CAST_STATE["at"] = time.time()
@@ -6084,6 +6370,15 @@ async def cast_play(request: Request):
     pushed = False
     if tv and name:
         pushed = await asyncio.to_thread(_push_play, tv, name, state["seq"], url_head)
+    elif tv:
+        # 空 file 是停止投屏：必须把 stop 推到电视，不能只改服务端状态。
+        pushed = await asyncio.to_thread(_push_stop, tv)
+        if pushed and prev_file:
+            threading.Thread(target=_stop_retry, args=(tv, state["seq"], prev_file),
+                             name="cast-stop-retry", daemon=True).start()
+    if pushed:
+        # push 成功就是一次最近成功接触：即使后面 probe 偶发失败，ctl/status 也有 tv 可用。
+        _remember_tv(tv)
     state["pushed"] = pushed
     state["tv_ip"] = tv["ip"] if tv else None
     log_line("[cast] " + ("停止" if not name else name) + (" → 推送 %s" % tv["ip"] if pushed else ""))
@@ -6123,8 +6418,10 @@ async def cast_ctl(request: Request):
 
         _CAST_STATE["rate"] = rate
     _cast_broadcast({"type": "ctl", "pos": pos, "paused": paused, "rate": rate})
-    # 非阻塞：只读缓存，过期就丢后台探测（见 _kick_tv_probe），避免页面卡十几秒
-    tv = _TV_PROBE_CACHE["tv"] if time.time() - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL else None
+    # 非阻塞：本次探测有效就用它；过期后回退最近成功 probe/push 的电视，
+    # 不能因为一次探测失败就 503（push 刚成功时电视明明可用）。
+    fresh_tv, last_tv, _ = _tv_cache_view()
+    tv = fresh_tv or last_tv
     _kick_tv_probe()
     if not tv:
         return JSONResponse({"ok": False, "error": "no tv"}, status_code=503)
