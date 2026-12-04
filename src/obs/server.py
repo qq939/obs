@@ -798,6 +798,16 @@ async def lifespan(app: FastAPI):
     os.makedirs(get_hls_dir(), exist_ok=True)
     # 启动日志落盘（供主机 logs/server.log 查看）
     log_line(f"OBS web app running on port {PORT} (obs dir: {app.state.upload_dir}, logs dir: {LOG_DIR})")
+    # 电视注册表：重启后先从磁盘恢复，避免等下一次公网刷新造成离线空窗
+    try:
+        _ensure_tv_registry_loaded()
+    except Exception as exc:
+        log_line("[cast] 启动加载电视注册表失败：%s" % exc)
+    # 服务端地址注册：启动时立即上报一次，之后每 5 分钟一次
+    try:
+        _start_server_announcer()
+    except Exception as exc:
+        log_line("[servers] 启动公网注册线程失败：%s" % exc)
     # 启动每日 04:00 的 HLS 检查任务（每天检查缺 HLS 的视频并生成分片）
     cron_task = asyncio.create_task(_hls_cron_loop()) if HLS_CRON_ENABLED else None
     # 视频全量索引：与 HLS 开关无关，每天必刷
@@ -5302,6 +5312,8 @@ _TV_REGISTRY_URL = _TV_PUBLIC_BASE + "/api/tv/registry"
 _TV_ANNOUNCE_URL = _TV_PUBLIC_BASE + "/api/tv/announce"
 _TV_REGISTRY: Dict[str, dict] = {}      # 报到落库（公网实例是注册表数据源）
 _TV_REGISTRY_LOCK = threading.Lock()
+_TV_REGISTRY_IO_LOCK = threading.Lock()
+_TV_REGISTRY_LOADED = {"done": False}
 _TV_TTL = 900.0                         # 15 分钟：电视 5 分钟一次心跳，掉线后仍可查
 _TV_PUBLIC_CACHE_TTL = 60.0             # 公网注册表缓存 60 秒，避免每次投屏都请求
 _TV_PUBLIC_CACHE = {"at": 0.0, "tvs": [], "error": None}
@@ -5320,6 +5332,129 @@ def _valid_tv_ip(ip: str) -> bool:
         return all(0 <= int(part) <= 255 for part in ip.split("."))
     except Exception:
         return False
+
+
+def _tv_registry_disk_path() -> str:
+    """电视注册表落盘路径：logs/tv_registry.json（LOG_DIR 与 server.log 相同）。"""
+    return os.path.join(LOG_DIR, "tv_registry.json")
+
+
+def _tv_registry_row(rec: dict, now: float) -> Optional[dict]:
+    """把一条磁盘/内存记录规整成稳定结构；IP 非法或已过 TTL 返回 None。"""
+    if not isinstance(rec, dict):
+        return None
+    ip = str(rec.get("ip") or "").strip()
+    if not _valid_tv_ip(ip):
+        return None
+    try:
+        port = int(rec.get("port") or _TV_PORT_DEFAULT)
+    except (TypeError, ValueError):
+        port = _TV_PORT_DEFAULT
+    if not (1 <= port <= 65535):
+        port = _TV_PORT_DEFAULT
+    raw_seen = rec.get("last_seen")
+    if raw_seen is None:
+        raw_seen = rec.get("last_seen_ts")
+    try:
+        seen_at = float(raw_seen or 0)
+    except (TypeError, ValueError):
+        seen_at = 0.0
+    if seen_at <= 0 or now - seen_at > _TV_TTL:
+        return None
+    return {"ip": ip, "port": port,
+            "name": str(rec.get("name") or "")[:64],
+            "ver": str(rec.get("ver") or "")[:32],
+            "last_seen": seen_at}
+
+
+def _tv_registry_load_from_disk() -> int:
+    """启动时把磁盘注册表读回内存；只保留 TTL 内的合法记录，绝不扫网段。"""
+    path = _tv_registry_disk_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        log_line("[cast] 电视注册表磁盘文件不存在，从空表开始：%s" % path)
+        return 0
+    except Exception as exc:
+        log_line("[cast] 读取电视注册表失败（%s）：%s；从空表开始" % (path, exc))
+        return 0
+    records = data.get("tvs") if isinstance(data, dict) else data
+    if not isinstance(records, list):
+        records = []
+    now = time.time()
+    loaded: Dict[str, dict] = {}
+    for rec in records:
+        row = _tv_registry_row(rec, now)
+        if row is not None:
+            loaded["%s:%d" % (row["ip"], row["port"])] = row
+    with _TV_REGISTRY_LOCK:
+        _TV_REGISTRY.clear()
+        _TV_REGISTRY.update(loaded)
+    log_line("[cast] 已从磁盘加载电视注册表 %d 条（TTL %ds）：%s" % (
+        len(loaded), int(_TV_TTL),
+        ", ".join("%s:%s" % (r["ip"], r["port"]) for r in loaded.values()) or "-"))
+    return len(loaded)
+
+
+def _ensure_tv_registry_loaded() -> None:
+    """幂等加载：启动时调用；registry/presence 首次读取也会兜底调用。"""
+    if _TV_REGISTRY_LOADED["done"]:
+        return
+    with _TV_REGISTRY_IO_LOCK:
+        if _TV_REGISTRY_LOADED["done"]:
+            return
+        _tv_registry_load_from_disk()
+        _TV_REGISTRY_LOADED["done"] = True
+
+
+def _tv_registry_persist() -> None:
+    """把当前内存注册表原子写入 logs/tv_registry.json；失败只记日志，不影响报到。"""
+    path = _tv_registry_disk_path()
+    with _TV_REGISTRY_IO_LOCK:
+        now = time.time()
+        with _TV_REGISTRY_LOCK:
+            rows = []
+            for rec in _TV_REGISTRY.values():
+                row = _tv_registry_row(rec, now)
+                if row is not None:
+                    rows.append(row)
+        payload = {"updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                   "ttl_sec": int(_TV_TTL), "tvs": rows}
+        tmp = path + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except Exception as exc:
+            log_line("[cast] 写电视注册表失败（%s）：%s" % (path, exc))
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _remember_public_tvs(tvs: list) -> None:
+    """把公网注册表结果缓存到本机内存并落盘，重启后仍能读到同一台电视。"""
+    if not tvs:
+        return
+    now = time.time()
+    changed = False
+    with _TV_REGISTRY_LOCK:
+        for rec in tvs:
+            row = _tv_registry_row(rec, now)
+            if row is None:
+                continue
+            key = "%s:%d" % (row["ip"], row["port"])
+            old = _TV_REGISTRY.get(key)
+            if old is None or row["last_seen"] > (old.get("last_seen") or 0):
+                _TV_REGISTRY[key] = row
+                changed = True
+    if changed:
+        _tv_registry_persist()
 
 
 def _tv_registry_snapshot() -> list:
@@ -5389,6 +5524,7 @@ def _fetch_public_tv_registry(force: bool = False) -> list:
                     "%s:%s" % (t["ip"], t["port"]) for t in tvs))
             else:
                 log_line("[cast] 公网电视注册表为空（电视 App 尚未报到）")
+        _remember_public_tvs(tvs)
         return [dict(t) for t in tvs]
 
 
@@ -5648,11 +5784,17 @@ async def tv_announce(request: Request):
     ver = str(body.get("ver") or "")[:32]
     now = time.time()
     key = "%s:%d" % (ip, port)
+    _ensure_tv_registry_loaded()
     with _TV_REGISTRY_LOCK:
         _TV_REGISTRY[key] = {"ip": ip, "port": port, "name": name, "ver": ver, "last_seen": now}
         for k, rec in list(_TV_REGISTRY.items()):
             if now - (rec.get("last_seen") or rec.get("at") or 0) > _TV_TTL:
                 _TV_REGISTRY.pop(k, None)
+    # 先落盘再响应：电视下一次心跳在 5 分钟后，重启窗口里只能靠这份文件
+    _tv_registry_persist()
+    # 公网实例自己收到报到：立刻让本机 registry 缓存失效，presence 不必等 60 秒
+    with _TV_PUBLIC_LOCK:
+        _TV_PUBLIC_CACHE["at"] = 0.0
     log_line("[cast] 电视报到 %s（%s / %s）" % (key, name or "?", ver or "?"))
     return JSONResponse({"ok": True,
                          "registered": {"ip": ip, "port": port, "name": name, "ver": ver},
@@ -5661,8 +5803,11 @@ async def tv_announce(request: Request):
 
 @app.get("/api/tv/registry")
 async def tv_registry():
-    """公网电视注册表：所有 OCS 服务端拉这个接口拿电视 IP（客户端缓存 60 秒）。"""
-    tvs = _tv_registry_snapshot()
+    """电视注册表：公网实例返回本地注册表；其它实例回源 OCS 公网并落盘缓存。"""
+    _ensure_tv_registry_loaded()
+    tvs = _fetch_public_tv_registry()
+    if not tvs:
+        tvs = _tv_registry_snapshot()
     return JSONResponse({"ok": True, "tvs": tvs, "count": len(tvs),
                          "ttl_sec": int(_TV_TTL), "server": url_head})
 
@@ -5674,9 +5819,145 @@ async def tv_registry():
 # ============================================================================
 _SERVER_REGISTRY_URL = _TV_PUBLIC_BASE + "/api/servers"
 _SERVER_ANNOUNCE_URL = _TV_PUBLIC_BASE + "/api/servers/announce"
+_SERVER_VERSION = os.environ.get("OCS_SERVER_VERSION") or "1.0"
+_SERVER_ANNOUNCE_INTERVAL = 300.0
 _SERVER_TTL = 900.0
 _SERVER_REGISTRY: Dict[str, dict] = {}
 _SERVER_REGISTRY_LOCK = threading.Lock()
+_SERVER_CACHE_TTL = 60.0
+_SERVER_CACHE = {"at": 0.0, "servers": [], "error": None}
+_SERVER_CACHE_LOCK = threading.Lock()
+_SERVER_SELF = {"name": "", "lan_base": "", "public_base": "", "version": _SERVER_VERSION, "at": ""}
+_SERVER_ANNOUNCE_STARTED = {"done": False}
+
+
+def _server_name() -> str:
+    return (os.environ.get("OCS_SERVER_NAME") or os.environ.get("SITE_NAME") or "ocs").strip()[:64]
+
+
+def _server_public_base() -> str:
+    return (os.environ.get("OCS_PUBLIC_BASE") or url_head).rstrip("/")
+
+
+def _read_lan_base() -> str:
+    """读宿主机任务每分钟写入的 lan_base.txt（19082/19086），不扫网段、不写死 IP。"""
+    candidates = [
+        os.path.join(os.getcwd(), "lan_base.txt"),
+        "/data/lan_base.txt",
+        os.path.join(os.path.dirname(__file__), "..", "..", "..", "lan_base.txt"),
+    ]
+    for path in candidates:
+        try:
+            if os.path.isfile(path):
+                base = open(path, encoding="utf-8").read().strip()
+                if base.startswith("http://") or base.startswith("https://"):
+                    return base.rstrip("/")
+        except OSError:
+            pass
+    env = (os.environ.get("OCS_LOCAL_BASE") or os.environ.get("OCS_LAN_BASE") or "").strip()
+    if env.startswith("http://") or env.startswith("https://"):
+        return env.rstrip("/")
+    return ""
+
+
+def _server_identity() -> dict:
+    return {
+        "name": _server_name(),
+        "lan_base": _read_lan_base(),
+        "public_base": _server_public_base(),
+        "version": _SERVER_VERSION,
+    }
+
+
+def _fetch_public_servers(force: bool = False) -> list:
+    """读 OCS 公网服务注册表，缓存 60 秒；失败缓存空列表，等下一轮。"""
+    now = time.time()
+    with _SERVER_CACHE_LOCK:
+        if not force and now - _SERVER_CACHE["at"] < _SERVER_CACHE_TTL:
+            return [dict(s) for s in _SERVER_CACHE["servers"]]
+        servers, error = [], None
+        try:
+            req = urllib_request.Request(_SERVER_REGISTRY_URL, headers={
+                "Accept": "application/json", "User-Agent": "ocs-server-registry/1.0"})
+            with urllib_request.urlopen(req, timeout=4.0) as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                raise ValueError("bad servers payload")
+            for rec in (data.get("servers") or []):
+                if not isinstance(rec, dict):
+                    continue
+                name = str(rec.get("name") or "").strip()[:64]
+                if not name:
+                    continue
+                servers.append({
+                    "name": name,
+                    "lan_base": str(rec.get("lan_base") or "").strip()[:200],
+                    "public_base": str(rec.get("public_base") or "").strip()[:200],
+                    "version": str(rec.get("version") or "")[:32],
+                    "last_seen": rec.get("last_seen"),
+                    "age_sec": rec.get("age_sec"),
+                })
+        except Exception as exc:
+            error = str(exc)
+        _SERVER_CACHE.update({"at": time.time(), "servers": servers, "error": error})
+        if error:
+            log_line("[servers] 公网服务注册表查询失败（%s）：%s；等下一轮" % (_SERVER_REGISTRY_URL, error))
+        return [dict(s) for s in servers]
+
+
+def _announce_server_once() -> bool:
+    payload = _server_identity()
+    payload["at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib_request.Request(_SERVER_ANNOUNCE_URL, data=data, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib_request.urlopen(req, timeout=5.0) as resp:
+            if not (200 <= resp.status < 300):
+                raise ValueError("HTTP %s" % resp.status)
+    except Exception as exc:
+        log_line("[servers] 公网服务注册上报失败（等 5 分钟重试）：%s" % exc)
+        return False
+    _SERVER_SELF.update(payload)
+    log_line("[servers] 已上报 %s lan=%s public=%s" % (
+        payload["name"], payload["lan_base"] or "-", payload["public_base"]))
+    return True
+
+
+def _start_server_announcer() -> None:
+    """启动后台线程：立即上报一次，之后每 5 分钟一次；不阻塞请求。"""
+    if _SERVER_ANNOUNCE_STARTED["done"]:
+        return
+    _SERVER_ANNOUNCE_STARTED["done"] = True
+
+    def _loop():
+        while True:
+            try:
+                _announce_server_once()
+            except Exception as exc:
+                log_line("[servers] 上报线程异常：%s" % exc)
+            time.sleep(_SERVER_ANNOUNCE_INTERVAL)
+
+    threading.Thread(target=_loop, name="server-registry-announce", daemon=True).start()
+
+
+@app.api_route("/api/net", methods=["GET", "HEAD"])
+async def api_net():
+    """返回本机内网地址（读宿主机每分钟更新的 lan_base.txt），供服务列表刷新。"""
+    name = _server_name()
+    lan_base = _read_lan_base()
+    parsed = urllib_parse.urlparse(lan_base)
+    return JSONResponse({
+        "ok": bool(lan_base),
+        "name": name,
+        "lan_base": lan_base,
+        "host": parsed.hostname or "",
+        "port": parsed.port or (443 if parsed.scheme == "https" else 80),
+        "public_base": _server_public_base(),
+        "version": _SERVER_VERSION,
+        "source": "local_file" if lan_base else "none",
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
 
 
 def _server_registry_snapshot() -> list:
@@ -5731,8 +6012,13 @@ async def server_announce(request: Request):
 
 @app.get("/api/servers")
 async def servers_list():
-    """公网服务端注册表：所有实例从这里读自己/别人的内网地址（客户端缓存 60 秒）。"""
-    servers = _server_registry_snapshot()
+    """服务端地址注册表：公网实例读本地；其它实例回源 OCS 公网，失败退回本机缓存。"""
+    if _is_public_registry_self():
+        servers = _server_registry_snapshot()
+    else:
+        servers = _fetch_public_servers()
+        if not servers:
+            servers = _server_registry_snapshot()
     return JSONResponse({"ok": True, "servers": servers, "count": len(servers),
                          "ttl_sec": int(_SERVER_TTL), "server": url_head})
 
