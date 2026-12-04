@@ -1,7 +1,7 @@
 # 服务对外访问地址前缀（站点域名，用于服务端生成的静态链接与示例文字）
 #   - 站点域名：https://ocs.dimond.top（反代终止 TLS；http 会 301 跳转到 https）
 #     = 宿主机 http://localhost:19082 = 容器内 http://localhost:8082
-#   - 网页端的「上传/下载」动作不走这里，而是由前端 JS 先试直连 http://localhost:19082、失败再回退本域名
+#   - 网页端的「上传/下载」动作只用当前页面 origin：LAN 打开即 LAN，公网域名打开即公网
 # 使用位置：
 #   - 首页「文件托管」curl 上传示例、文件列表下载链接前缀、上传成功响应文本、启动日志示例
 import os
@@ -498,6 +498,9 @@ DURATION_PROBE_WORKERS = 4
 _duration_cache: Dict[tuple, float] = {}
 _DURATION_CACHE_LOCK = threading.Lock()
 duration_executor = ThreadPoolExecutor(max_workers=DURATION_PROBE_WORKERS, thread_name_prefix="ffprobe")
+# 9p 上单次 stat 约 3ms；/videos 对 127 个文件串行 stat 要 0.4s。
+# 用独立小线程池并发取 size/mtime，避免和 ffprobe 抢 duration_executor。
+video_stat_executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="video_stat")
 
 def _hls_signature(name: str) -> float:
     """HLS m3u8 的 mtime（无 HLS 返回 0），用于让缓存能感知 HLS 生成/更新"""
@@ -714,25 +717,49 @@ def list_video_files() -> List[dict]:
 
     videos = []
     stale = False
+    entries = []
     try:
-        names = os.listdir(upload_dir)
+        with os.scandir(upload_dir) as it:
+            for entry in it:
+                if (os.path.splitext(entry.name)[1].lower() in VIDEO_EXTS
+                        and entry.is_file()):
+                    entries.append(entry)
     except Exception:
-        names = []
-    for name in names:
-        if os.path.splitext(name)[1].lower() not in VIDEO_EXTS:
-            continue
-        p = os.path.join(upload_dir, name)
+        entries = []
+
+    def _stat_entry(entry):
         try:
-            if not os.path.isfile(p):
-                continue
-            st = os.stat(p)
+            return entry.name, entry.stat()
         except OSError:
+            return entry.name, None
+
+    stat_map = {}
+    if entries:
+        try:
+            for _name, _st in video_stat_executor.map(_stat_entry, entries):
+                if _st is not None:
+                    stat_map[_name] = _st
+        except Exception:
+            # 线程池异常时退回串行，保证列表不丢文件
+            for entry in entries:
+                _name, _st = _stat_entry(entry)
+                if _st is not None:
+                    stat_map[_name] = _st
+
+    for entry in entries:
+        name = entry.name
+        st = stat_map.get(name)
+        if st is None:
             continue
         old = cached.get(name)
-        if old and old.get("size") == st.st_size and old.get("mtime") == st.st_mtime:
+        same = bool(old and old.get("size") == st.st_size and old.get("mtime") == st.st_mtime)
+        if same:
             duration = float(old.get("duration") or 0.0)
+            # HLS 目录在 9p 挂载上逐个 exists 很慢；文件没变时复用索引里的 hlsReady
+            hls_ready = bool(old.get("hlsReady")) if "hlsReady" in old else hls_exists(name)
         else:
             duration = None      # 新文件/改过 → 下面补探测
+            hls_ready = hls_exists(name)
             stale = True
         videos.append({
             "name": name,
@@ -741,7 +768,7 @@ def list_video_files() -> List[dict]:
             "duration": duration,
             "url": f"/obs/{quote(name)}",
             "hls": f"/hls/{quote(name)}/index.m3u8",
-            "hlsReady": hls_exists(name),
+            "hlsReady": hls_ready,
         })
 
     if len(cached) != len(videos):
@@ -835,7 +862,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-# 跨域：页面可能从 ocs.dimond.top 加载，却把上传/接口请求发往 http://localhost:19082（或反之）。
+# 跨域：上传/接口只走当前页面 origin；保留 CORS 配置兼容旧客户端。
 # 不放开 CORS，分片上传的预检（PUT + X-Chunk-SHA256）会被浏览器拦截。
 app.add_middleware(
     CORSMiddleware,
@@ -1072,6 +1099,25 @@ async def save_notice_file(request: Request):
         return {"status": "ok", "filename": filename}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save notice: {str(e)}")
+
+def _request_origin(request: Request) -> str:
+    """当前请求的对外 origin：LAN 页面返回 LAN，公网反代进入时保留公网入口。
+
+    request.url.scheme 在反代后可能是 http，所以 Host 等于 URL_HEAD 的公网域名时
+    按 url_head 的 scheme 还原；其余情况一律用当前请求自己的 Host。
+    """
+    host = request.headers.get("host") or request.url.netloc
+    public_host = urllib_parse.urlparse(url_head).netloc
+    scheme = (request.headers.get("x-forwarded-proto")
+              or ("https" if host == public_host and url_head.startswith("https")
+                  else request.url.scheme))
+    return ("%s://%s" % (scheme, host)) if host else url_head
+
+
+def _request_file_url(request: Request, name: str) -> str:
+    """上传响应/直链：优先跟随当前请求 origin，不回退公网 FALLBACK。"""
+    return "%s/%s" % (_request_origin(request), name)
+
 
 @app.get("/")
 async def homepage(request: Request, sort: str = Query("time")):
@@ -1472,7 +1518,7 @@ async def homepage(request: Request, sort: str = Query("time")):
             }
 
             // 单文件直传（≤10MB）：整段上传 + 整段校验（X-File-SHA256，服务端校验后才落账）
-            // 且先试 http://localhost:19082，不可达再回退 https://ocs.dimond.top
+            // 只走当前页面 origin；folderId 非空时走文件夹暂存接口
             // folderId 非空时走文件夹暂存接口，URL 使用相对路径（保留目录层级）
             async function uploadOneFileDirect(file, onProgress, folderId) {
                 const base = await obsBase();
@@ -2075,7 +2121,7 @@ async def homepage(request: Request, sort: str = Query("time")):
                 if (hintEl) {
                     if (!secureCtx) {
                         hintEl.textContent = '当前页面不是安全上下文（需 https 或 localhost），无法直接选择文件夹。'
-                            + '请改用 https://ocs.dimond.top 访问，或把多个文件夹一次拖到页面。';
+                            + '请改用 https 访问，或把多个文件夹一次拖到页面。';
                     } else {
                         let hintText = '浏览器目录选择器一次只能选一个文件夹（Web 标准限制），可用以下方式多选：';
                         if (canSplit) hintText += '在下方勾选该文件夹内的多个子文件夹分别打包；';
@@ -2957,31 +3003,13 @@ async def homepage(request: Request, sort: str = Query("time")):
             });
         </script>
         <script>
-            // 下载/打开：先试宿主机本地地址 http://localhost:19082，不可用再回退域名 https://ocs.dimond.top
-            // 页面文字只展示域名 https://ocs.dimond.top；本地地址仅用于加速探测（二者指向同一服务）
-            // 回退必须用 https：页面本身是 https，向 http 域名发 XHR/fetch 会被浏览器按混合内容拦截。
-            var DOWNLOAD_HOST_PRIMARY = "__OCS_LOCAL_BASE__";
-            var DOWNLOAD_HOST_FALLBACK = "__OCS_FALLBACK_BASE__";
-
-            // 上传/接口地址：先试 http://localhost:19082，不可达再回退域名 https://ocs.dimond.top
-            var OBS_HOSTS = [DOWNLOAD_HOST_PRIMARY, DOWNLOAD_HOST_FALLBACK];
+            // 上传/下载/接口只走当前页面 origin：LAN 打开就是 LAN，公网域名打开就是公网。
+            // 不再探测 localhost 或回退另一个域名，避免 LAN 页面把上传/下载发到公网。
+            var OBS_HOSTS = [""];
             var _obsBasePromise = null;
             function obsBase() {
                 if (!_obsBasePromise) {
-                    _obsBasePromise = (async function () {
-                        for (var i = 0; i < OBS_HOSTS.length; i++) {
-                            var h = OBS_HOSTS[i];
-                            try {
-                                var ctl = (typeof AbortController !== "undefined") ? new AbortController() : null;
-                                var t = setTimeout(function () { if (ctl) { try { ctl.abort(); } catch (e) {} } }, 1200);
-                                await fetch(h + "/health", { method: "HEAD", mode: "no-cors", cache: "no-store",
-                                                             signal: ctl ? ctl.signal : undefined });
-                                clearTimeout(t);
-                                return h;
-                            } catch (e) { /* 换下一个 host */ }
-                        }
-                        return "";   // 都不可达：回退为相对当前页 origin
-                    })();
+                    _obsBasePromise = Promise.resolve("");   // 相对地址 = 当前页面 origin
                 }
                 return _obsBasePromise;
             }
@@ -2995,7 +3023,7 @@ async def homepage(request: Request, sort: str = Query("time")):
                 return host + "/" + String(name).split("/").map(encodeURIComponent).join("/");
             }
 
-            // 下载/查看地址：页面加载后统一改写为「先 http://localhost:19082，不可达再 https://ocs.dimond.top」。
+            // 下载/查看地址：页面加载后统一改写为当前页面 origin（相对地址）。
             // 关键：不能在点击回调里先 preventDefault 再异步探测、之后用 a.click() 触发下载——
             // 程序化点击发生在用户手势之外，会被浏览器当作弹窗拦截（点击「没反应」）；
             // 而复制链接粘贴到地址栏属于直接导航，不受拦截，所以才「粘贴能下、点击不能」。
@@ -3325,13 +3353,14 @@ async def homepage(request: Request, sort: str = Query("time")):
     # 动态设置 active 类
     time_active = "active" if sort != 'ext' else ""
     ext_active = "active" if sort == 'ext' else ""
-    html = html.replace("{time_active}", time_active).replace("{ext_active}", ext_active).replace("{url_head}", url_head)
+    page_origin = _request_origin(request)
+    html = html.replace("{time_active}", time_active).replace("{ext_active}", ext_active).replace("{url_head}", page_origin)
     
     if not files_list:
         html += '<li class="empty">暂无文件</li>'
     else:
         for f in files_list:
-            file_url = f"{url_head}/{f}"
+            file_url = f"{page_origin}/{f}"
             safe_f = html_escape(f)
             # 可预览的扩展名：点击文件名先进预览页（右上角有明显下载按钮）
             if is_previewable(f):
@@ -3354,9 +3383,6 @@ async def homepage(request: Request, sort: str = Query("time")):
     </body>
     </html>
     """
-    # 宿主机本地直连地址：默认 19082（ocs 卡片），其它卡片用自己的端口，避免把上传发到别的卡片
-    html = html.replace("__OCS_LOCAL_BASE__", os.environ.get("OCS_LOCAL_BASE", "http://localhost:19082"))
-    html = html.replace("__OCS_FALLBACK_BASE__", os.environ.get("OCS_FALLBACK_BASE", url_head))
     html = html.replace("__SITE_NAME__", os.environ.get("SITE_NAME", "文件托管服务"))
     # 安卓 App 下载入口：upload 目录里放了 ocs.apk / ocstv.apk 才显示（TV 版另给一个链接）
     try:
@@ -3821,7 +3847,7 @@ async def upload_init(request: Request):
                     url = f"/api/folder/{folder_id}/file/{quote(relpath, safe='/')}"
                     log_line(f"文件夹秒传命中 folder={folder_id} file={relpath} size={size} chunks={total_chunks}")
                 else:
-                    url = f"{url_head}/{filename}"
+                    url = _request_file_url(request, filename)
                     log_line(f"秒传命中 file={filename} size={size} chunks={total_chunks}")
                 return JSONResponse({"skip": True, "url": url,
                                      "folder_id": folder_id, "relpath": relpath if folder_id else None})
@@ -4255,7 +4281,7 @@ async def upload_file_form(request: Request):
                     raise HTTPException(status_code=413, detail="文件过大")
         
         log_line(f"上传完成(表单) file={filename} bytes={total_written} -> {save_path}")
-        return Response(content=f"文件上传成功: {url_head}/{filename}", media_type="text/plain", status_code=201)
+        return Response(content=f"文件上传成功: {_request_file_url(request, filename)}", media_type="text/plain", status_code=201)
         
     except Exception as e:
         log_line(f"上传失败(表单) error={e}")
@@ -4295,7 +4321,7 @@ async def upload_file_put(filename: str, request: Request):
                 log_line(f"上传失败(PUT-校验) file={filename} 整段 SHA-256 不一致")
                 raise HTTPException(status_code=400, detail="整段 SHA-256 校验失败")
 
-        file_url = f"{url_head}/{filename}"
+        file_url = _request_file_url(request, filename)
         log_line(f"上传完成(PUT) file={filename} bytes={total_written} -> {save_path}")
         return Response(content=file_url, media_type="text/plain", status_code=201)
     except HTTPException:
