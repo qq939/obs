@@ -130,21 +130,10 @@
     // entry.t 一旦写下去就跟这个 entry 绑定，不能被 positions 覆盖。
     // 原因：同一视频可能在 5 格中以多个 entry 出现，每个 entry 各自有独立的播放历史；
     // 共享 positions 会让所有 entry 退化成同一个 t。
-    // 公网入口对「起点>0」的 Range 要按偏移线性等待（/obs 的 faststart 副本只能保证
-    // 从 0 起播）。随播默认给随机时间点，会让公网页每次切视频都先黑屏几十秒，
-    // 所以公网 origin 下随机时间点退化为 0；局域网 origin 仍然保留随机起播。
-    const _PUBLIC_ORIGIN = (() => {
-        try {
-            const uh = window.__OCS_CFG__ && window.__OCS_CFG__.urlHead;
-            return !!(uh && location.origin === new URL(uh).origin);
-        } catch (e) { return false; }
-    })();
-
     function _timeFor(v) {
         if (!v) return 0;
         // 关闭随播 → 每个视频都从 00:00:00 开始；只有随机模式才给随机时间点
         if (!random) return 0;
-        if (_PUBLIC_ORIGIN) return 0;
         const dur = (Number.isFinite(v.duration) && v.duration > 0) ? v.duration : 60;
         return Math.max(0, Math.random() * Math.max(1, dur - 0.5));
     }
