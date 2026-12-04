@@ -4272,10 +4272,10 @@ async def upload_file_put(filename: str, request: Request):
 # ============================================================================
 
 @app.get("/video")
-async def video_page():
+async def video_page(request: Request):
     """视频页面 - 使用静态文件。
     页面里 app.js 是静态文件，拿不到服务端模板替换，所以在这里注入 window.__OCS_CFG__：
-    hosts = 接口主机候选（优先宿主本地地址，失败回退对外域名），urlHead = 对外地址前缀。
+    hosts = 当前页面 origin；urlHead = 对外地址前缀。
     不注入的话 app.js 只能写死，换机器部署就会去拉别的机器的视频列表。"""
     static_dir = get_video_static_dir()
     index_path = os.path.join(static_dir, "index.html")
@@ -4283,11 +4283,15 @@ async def video_page():
         return HTMLResponse(content="<h1>Video page not found</h1>", status_code=404)
     with open(index_path, "r", encoding="utf-8") as f:
         html = f.read()
-    hosts = []
-    for h in (os.environ.get("OCS_LOCAL_BASE", "http://localhost:19082"), url_head):
-        h = (h or "").rstrip("/")
-        if h and h not in hosts:
-            hosts.append(h)
+    # 不再展示/回退外网域名：从哪个地址打开 video 就用哪个 origin
+    # 反向代理后面 request 是 http，Host 是公网域名时按 url_head 的 scheme 还原 https
+    host = request.headers.get("host") or request.url.netloc
+    public_host = urllib_parse.urlparse(url_head).netloc
+    scheme = (request.headers.get("x-forwarded-proto")
+              or ("https" if host == public_host and url_head.startswith("https")
+                  else request.url.scheme))
+    host_origin = "%s://%s" % (scheme, host) if host else ""
+    hosts = [host_origin] if host_origin else []
     cfg = '{"hosts": %s, "urlHead": %s}' % (json.dumps(hosts), json.dumps(url_head))
     inject = '<script>window.__OCS_CFG__ = %s;</script>' % cfg
     if "</head>" in html:
