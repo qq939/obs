@@ -920,6 +920,34 @@ async def websocket_endpoint(websocket: WebSocket):
         print(f"WebSocket Handler Error: {e}", flush=True)
         manager.disconnect(websocket)
 
+@app.api_route("/api/net", methods=["GET", "HEAD"])
+async def api_net():
+    """返回本机在 OCS 公网服务注册表里的内网地址，供 OCS App 服务列表刷新。
+
+    只读公网 /api/servers（缓存 60 秒）；查询失败就用本机最近一次上报值，
+    不读固定 IP、不扫网段。
+    """
+    name = _server_name()
+    servers = await asyncio.to_thread(_fetch_public_servers)
+    me = next((s for s in servers if s.get("name") == name), None)
+    if me is None:
+        me = next((s for s in servers if s.get("public_base") == _server_public_base()), None)
+    rec = me or (dict(_SERVER_SELF) if _SERVER_SELF.get("name") == name else _server_identity())
+    lan_base = str(rec.get("lan_base") or "").strip()
+    parsed = urllib_parse.urlparse(lan_base)
+    return JSONResponse({
+        "ok": bool(lan_base),
+        "name": name,
+        "lan_base": lan_base,
+        "host": parsed.hostname or "",
+        "port": parsed.port or (443 if parsed.scheme == "https" else 80),
+        "public_base": rec.get("public_base") or _server_public_base(),
+        "version": rec.get("version") or _SERVER_VERSION,
+        "source": "public_registry" if me else "self_announce",
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+
+
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     # HEAD 也要支持：面板/其它服务用 HEAD 探活，只注册 GET 会返回 405
@@ -5521,6 +5549,112 @@ _SERVER_ANNOUNCE_URL = _TV_PUBLIC_BASE + "/api/servers/announce"
 _SERVER_TTL = 900.0
 _SERVER_REGISTRY: Dict[str, dict] = {}
 _SERVER_REGISTRY_LOCK = threading.Lock()
+
+
+_SERVER_VERSION = os.environ.get("OCS_SERVER_VERSION") or "1.0"
+_SERVER_CACHE_TTL = 60.0
+_SERVER_CACHE = {"at": 0.0, "servers": [], "error": None}
+_SERVER_CACHE_LOCK = threading.Lock()
+_SERVER_CACHE_LAST = {"key": None}
+_SERVER_SELF = {"name": "", "lan_base": "", "public_base": "", "version": _SERVER_VERSION, "at": ""}
+
+
+def _server_name() -> str:
+    return (os.environ.get("OCS_SERVER_NAME") or os.environ.get("SITE_NAME") or "ocs").strip()[:64]
+
+
+def _server_public_base() -> str:
+    return (os.environ.get("OCS_PUBLIC_BASE") or url_head).rstrip("/")
+
+
+def _read_lan_base() -> str:
+    """读宿主机任务每分钟写入的 lan_base.txt（19082/19086）。
+
+    host-network 容器（202）没有这个文件时，用 UDP connect 让内核选出口网卡，
+    取本机地址；仍然不扫描。bridge 容器取到 172.x 时返回空，等宿主机任务写文件。
+    """
+    candidates = [
+        os.path.join(os.getcwd(), "lan_base.txt"),
+        "/data/lan_base.txt",
+        os.path.join(os.path.dirname(__file__), "..", "..", "lan_base.txt"),
+    ]
+    for path in candidates:
+        try:
+            if os.path.isfile(path):
+                base = open(path, encoding="utf-8").read().strip()
+                if base.startswith("http://") or base.startswith("https://"):
+                    return base.rstrip("/")
+        except OSError:
+            pass
+    env = (os.environ.get("OCS_LAN_BASE") or "").strip()
+    if env.startswith("http://") or env.startswith("https://"):
+        return env.rstrip("/")
+    try:
+        import socket as _socket
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        try:
+            # UDP connect 不发包，只让内核按默认路由选一个本机地址
+            sock.connect(("223.5.5.5", 53))
+            ip = sock.getsockname()[0]
+        finally:
+            sock.close()
+        if ip and not ip.startswith(("127.", "169.254.", "172.", "192.168.65.")):
+            return "http://%s:%d" % (ip, PORT)
+    except Exception:
+        pass
+    return ""
+
+
+def _server_identity() -> dict:
+    return {
+        "name": _server_name(),
+        "lan_base": _read_lan_base(),
+        "public_base": _server_public_base(),
+        "version": _SERVER_VERSION,
+    }
+
+
+def _fetch_public_servers(force: bool = False) -> list:
+    """读 OCS 公网服务注册表，缓存 60 秒；失败缓存空列表，等下一轮。"""
+    now = time.time()
+    with _SERVER_CACHE_LOCK:
+        if not force and now - _SERVER_CACHE["at"] < _SERVER_CACHE_TTL:
+            return [dict(s) for s in _SERVER_CACHE["servers"]]
+        servers, error = [], None
+        try:
+            req = urllib_request.Request(_SERVER_REGISTRY_URL, headers={
+                "Accept": "application/json", "User-Agent": "ocs-server-registry/1.0"})
+            with urllib_request.urlopen(req, timeout=4.0) as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                raise ValueError("bad servers payload")
+            for rec in (data.get("servers") or []):
+                if not isinstance(rec, dict):
+                    continue
+                name = str(rec.get("name") or "").strip()[:64]
+                if not name:
+                    continue
+                servers.append({
+                    "name": name,
+                    "lan_base": str(rec.get("lan_base") or "").strip()[:200],
+                    "public_base": str(rec.get("public_base") or "").strip()[:200],
+                    "version": str(rec.get("version") or "")[:32],
+                    "last_seen": rec.get("last_seen"),
+                    "age_sec": rec.get("age_sec"),
+                })
+        except Exception as exc:
+            error = str(exc)
+        _SERVER_CACHE.update({"at": time.time(), "servers": servers, "error": error})
+        key = ("err:" + error) if error else "ok:" + ",".join(
+            "%s=%s" % (s["name"], s["lan_base"]) for s in servers)
+        if key != _SERVER_CACHE_LAST["key"]:
+            _SERVER_CACHE_LAST["key"] = key
+            if error:
+                log_line("[servers] 公网服务注册表查询失败（%s）：%s；等下一轮" % (_SERVER_REGISTRY_URL, error))
+            else:
+                log_line("[servers] 公网服务注册表：%s" % ", ".join(
+                    "%s=%s" % (s["name"], s["lan_base"] or "-") for s in servers))
+        return [dict(s) for s in servers]
 
 
 def _server_registry_snapshot() -> list:
