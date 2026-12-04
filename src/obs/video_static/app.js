@@ -1506,8 +1506,17 @@
     // 只做两件事：① 把移交开起来；② 手机为主控，把进度/播放状态同步到电视那一路。
     const airplayBtn = document.getElementById('btnAirplay');
 
-    function tvSeek(t) {
+    // 移交后的「静默期」：刚接上 AirPlay 的前 10 秒一律不 seek、不改速率。
+    // 接收端这时候正在建缓冲，任何一次 currentTime 赋值都会让画面钉死在那一帧。
+    let handoffGraceUntil = 0;
+    function tvSeek(t, force) {
         if (!tvWireless() || !isFinite(t)) return;
+        // force=true 给「用户手动拖进度条」用：这是明确意图，必须立刻同步，
+        // 不受静默期/缓冲状态限制；自动纠正才走下面那两道闸。
+        if (!force) {
+            if (Date.now() < handoffGraceUntil) return;
+            if (tvVideo.readyState < 1) return;
+        }
         try { tvVideo.currentTime = t; } catch (e) {}
     }
     // 第一页（信息页）是 -3x 倒放：负速率 AirPlay 播不了，且倒放的 currentTime 一直在倒退，
@@ -1519,12 +1528,13 @@
         if (!tvSyncable()) return;
         if (video.paused) { tvVideo.pause(); return; }
         tvVideo.playbackRate = video.playbackRate;
-        if (Math.abs(tvVideo.currentTime - video.currentTime) > 0.5) tvSeek(video.currentTime);
+        // 只在偏得离谱（>5 秒）时才 seek：频繁 seek 是 AirPlay 卡顿的主因
+        if (Math.abs(tvVideo.currentTime - video.currentTime) > 5) tvSeek(video.currentTime);
         tvVideo.play().catch(() => {});
     }
     video.addEventListener('play', tvFollow);
     video.addEventListener('pause', () => { if (tvWireless()) tvVideo.pause(); });
-    video.addEventListener('seeked', () => { if (tvSyncable()) tvSeek(video.currentTime); });
+    video.addEventListener('seeked', () => { if (tvWireless()) tvSeek(video.currentTime, true); });
     video.addEventListener('ratechange', () => {
         if (!tvWireless()) return;
         // 只在正速率时下发；倒放/冻结（0 或负数）一律不碰电视那一路
@@ -1535,16 +1545,19 @@
     });
     // 全屏兜底：有些 iOS 版本不派发 webkitplaybacktargetstatechange，
     // 靠轮询保证「一旦移交成功就把全屏收掉」，否则用户只能看到黑屏全屏。
+    // 1 秒一次就够：太快（原来 500ms）在某些 iOS 上会让画面反复闪。
     setInterval(() => {
         if (tvWireless() && tvVideo.webkitDisplayingFullscreen) exitTvFullscreen();
-    }, 500);
+    }, 1000);
 
-    // 漂移纠正：手机是主控，每 2 秒拉一次
+    // 漂移纠正：手机是主控，每 5 秒比一次。
+    // 阈值从 0.5 秒放宽到 3 秒、频率从 2 秒降到 5 秒——每次 seek 在 AirPlay 上
+    // 都是一次重缓冲，之前就是它把投送搞成「一顿一顿」的。
     setInterval(() => {
-        if (tvSyncable() && Math.abs(tvVideo.currentTime - video.currentTime) > 0.5) {
+        if (tvSyncable() && Math.abs(tvVideo.currentTime - video.currentTime) > 3) {
             tvSeek(video.currentTime);
         }
-    }, 2000);
+    }, 5000);
 
     if (airplayBtn) {
         const castTvBtn = document.getElementById('btnCastTv');
@@ -1734,6 +1747,39 @@
         refreshCastStatus();
         setInterval(refreshCastStatus, 5000);
 
+        // ---- 无线显示（Miracast）----
+        // 只能「打开电视自带的投屏接收界面」：Miracast 走 Wi-Fi Direct，手机和电视
+        // 得在同一房间直连，服务器代替不了连接，所以先讲清楚，再去点电视上的入口。
+        const wirelessBtn = document.getElementById('btnWireless');
+        let wirelessTimer = 0;
+        function wirelessLabel(text, ms) {
+            if (!wirelessBtn) return;
+            wirelessBtn.textContent = text;
+            clearTimeout(wirelessTimer);
+            wirelessTimer = setTimeout(() => {
+                wirelessBtn.textContent = '无线显示';
+                wirelessBtn.style.opacity = '';
+            }, ms);
+        }
+        if (wirelessBtn) {
+            wirelessBtn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                wirelessBtn.style.opacity = '0.6';
+                wirelessLabel('手机需在同一房间用系统投屏', 2400);
+                // 先让提示留在屏幕上，再发指令；否则用户只看到电视动了，不知道手机要做什么
+                await new Promise((res) => setTimeout(res, 1200));
+                try {
+                    const r = await fetch('/api/cast/wireless-display', { method: 'POST', cache: 'no-store' });
+                    const d = await r.json();
+                    if (d.ok) wirelessLabel('电视已打开投屏', 3000);
+                    else if (d.error === 'no tv') wirelessLabel('电视不在线', 3000);
+                    else wirelessLabel('电视没有投屏入口', 3500);
+                } catch (err) {
+                    wirelessLabel('请求失败', 3000);
+                }
+            });
+        }
+
         if (!NATIVE_HLS) {
             // 非 Safari 没有 AirPlay：只藏 AirPlay 按钮，整行由 syncCastRow 决定
             airplayBtn.style.display = 'none';
@@ -1762,8 +1808,17 @@
                 airplayBtn.classList.toggle('active', on);
                 if (on) {
                     video.muted = true;          // 避免电视和手机双声道
-                    tvVideo.playbackRate = video.playbackRate;
-                    tvSeek(video.currentTime);
+                    // 移交瞬间：设 10 秒静默期，并且这一次定位要在「开始静默期之前」做掉。
+                    // 顺序很重要——先对齐再静默，否则刚接上就被自己的 seek 钉住画面。
+                    try { tvVideo.currentTime = video.currentTime; } catch (e) {}
+                    handoffGraceUntil = Date.now() + 10000;
+                    // 速率放在静默期之后单独下发：接上的一瞬间同时改速率，部分接收端会直接停帧
+                    const targetRate = video.playbackRate;
+                    setTimeout(() => {
+                        if (!tvWireless()) return;
+                        try { tvVideo.playbackRate = targetRate; } catch (e) {}
+                        tvVideo.play().catch(() => {});
+                    }, 12000);
                     tvVideo.play().catch(() => {});
                     // 移交成功就收起原生全屏，回到页面（手机看主画面）
                     exitTvFullscreen();
@@ -1793,7 +1848,7 @@
             : ((_mv && _mv.duration) || 0);
         if (_dur > 0) {
             video.currentTime = ratio * _dur;
-            tvSeek(ratio * _dur);   // 进度条同时驱动电视那一路
+            tvSeek(ratio * _dur, true);   // 用户拖进度条：强制同步，不受静默期限制
         }
     }
 

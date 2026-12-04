@@ -115,6 +115,36 @@ def add(magnet: str) -> dict:
     return {"ok": True, "gid": ih}
 
 
+def add_torrent_file(path: str) -> dict:
+    """加一个本地 .torrent 文件（http(s) 直链下到 .torrent 时走这里）。
+
+    gid 仍然用 infohash，和 add() 共用同一套任务表：元数据已经在文件里，
+    下一轮 _pump_once 就会列出文件、压优先级、等用户勾选。"""
+    import libtorrent as lt
+    sess = _get_session()
+    ti = lt.torrent_info(path)
+    ih = str(ti.info_hashes().v1)
+    with _lock:
+        if ih in _tasks and not _tasks[ih].get("done"):
+            return {"ok": True, "gid": ih, "existing": True}
+    task_dir = os.path.join(_config.save_root, uuid.uuid4().hex[:16])
+    os.makedirs(task_dir, exist_ok=True)
+    params = lt.add_torrent_params()
+    params.ti = ti
+    params.save_path = task_dir
+    handle = sess.add_torrent(params)
+    with _lock:
+        _tasks[ih] = {
+            "gid": ih, "name": ti.name(), "dir": task_dir, "status": "active",
+            "phase": "metadata", "done": False, "error": "",
+            "total": 0, "completed": 0, "speed": 0, "seeders": 0, "connections": 0,
+            "fileList": [], "files": [], "dropped": 0, "started": time.time(),
+        }
+        _handles[ih] = handle
+    _log("[dl] 新增 torrent 文件任务 %s（%s）" % (ih, ti.name()))
+    return {"ok": True, "gid": ih}
+
+
 def start(gid: str, indexes) -> dict:
     """用户勾好文件后真正开始下载。indexes 是 1 起的文件序号；空表示全下。"""
     with _lock:

@@ -6,8 +6,9 @@ fastapi
 uvicorn[standard]
 python-multipart
 aiofiles
-# Office 在线预览（纯 Python 转 HTML，不依赖 LibreOffice/Office 套件）
+# 办公文档在线预览（纯 Python 转 HTML，不依赖 LibreOffice）
 mammoth
 openpyxl
 xlrd
 python-pptx
+libtorrent

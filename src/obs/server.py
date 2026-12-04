@@ -36,6 +36,7 @@ import uvicorn
 import aiofiles
 from contextlib import asynccontextmanager
 import hashlib
+import ipaddress
 import downloader            # 同目录模块（server.py 是脚本启动，目录本身就在 sys.path 上）
 import base64
 
@@ -531,7 +532,7 @@ def probe_duration_sync(file_path: str, name: str = "") -> float:
         try:
             result = subprocess.run(
                 ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", file_path],
-                capture_output=True, text=True, timeout=4
+                capture_output=True, text=True, timeout=15
             )
             data = json.loads(result.stdout)
             d = float(data.get("format", {}).get("duration", 0))
@@ -728,10 +729,14 @@ def list_video_files() -> List[dict]:
         except OSError:
             continue
         old = cached.get(name)
-        if old and old.get("size") == st.st_size and old.get("mtime") == st.st_mtime:
+        same = bool(old and old.get("size") == st.st_size and old.get("mtime") == st.st_mtime)
+        if same:
             duration = float(old.get("duration") or 0.0)
+            # HLS 目录在 9p 挂载上逐个 exists 很慢；文件没变时复用索引里的 hlsReady
+            hls_ready = bool(old.get("hlsReady")) if "hlsReady" in old else hls_exists(name)
         else:
             duration = None      # 新文件/改过 → 下面补探测
+            hls_ready = hls_exists(name)
             stale = True
         videos.append({
             "name": name,
@@ -740,7 +745,7 @@ def list_video_files() -> List[dict]:
             "duration": duration,
             "url": f"/obs/{quote(name)}",
             "hls": f"/hls/{quote(name)}/index.m3u8",
-            "hlsReady": hls_exists(name),
+            "hlsReady": hls_ready,
         })
 
     if len(cached) != len(videos):
@@ -798,6 +803,15 @@ async def lifespan(app: FastAPI):
     os.makedirs(get_hls_dir(), exist_ok=True)
     # 启动日志落盘（供主机 logs/server.log 查看）
     log_line(f"OBS web app running on port {PORT} (obs dir: {app.state.upload_dir}, logs dir: {LOG_DIR})")
+    # 电视注册表：重启后先从磁盘恢复，避免等电视下一次 5 分钟心跳造成离线空窗
+    try:
+        _ensure_tv_registry_loaded()
+    except Exception as exc:
+        log_line("[cast] 启动加载电视注册表失败：%s" % exc)
+    try:
+        _start_server_announcer()
+    except Exception as exc:
+        log_line("[servers] 启动公网注册线程失败：%s" % exc)
     # 启动每日 04:00 的 HLS 检查任务（每天检查缺 HLS 的视频并生成分片）
     cron_task = asyncio.create_task(_hls_cron_loop()) if HLS_CRON_ENABLED else None
     # 视频全量索引：与 HLS 开关无关，每天必刷
@@ -806,7 +820,15 @@ async def lifespan(app: FastAPI):
     downloader.configure(DL_ROOT, app.state.upload_dir)
     downloader.set_logger(log_line)
     downloader.start_loop()
+    # DLNA 投屏接收端：默认关；DLNA_RECEIVER=1 才起。起不来只记日志，不影响其它功能。
+    if DLNA_RECEIVER_ENABLED:
+        try:
+            _start_dlna_receiver()
+            log_line("[dlna] 接收端已启动 name=%s port=%d" % (DLNA_NAME, DLNA_PORT))
+        except Exception as exc:
+            log_line("[dlna] 接收端启动失败（其它功能不受影响）：%s" % exc)
     yield
+    _stop_dlna_receiver()
     # Shutdown：取消定时任务
     for t in (cron_task, index_task):
         if t is not None:
@@ -911,6 +933,34 @@ async def websocket_endpoint(websocket: WebSocket):
     except Exception as e:
         print(f"WebSocket Handler Error: {e}", flush=True)
         manager.disconnect(websocket)
+
+@app.api_route("/api/net", methods=["GET", "HEAD"])
+async def api_net():
+    """返回本机在 OCS 公网服务注册表里的内网地址，供 OCS App 服务列表刷新。
+
+    只读公网 /api/servers（缓存 60 秒）；查询失败就用本机最近一次上报值，
+    不读固定 IP、不扫网段。
+    """
+    name = _server_name()
+    servers = await asyncio.to_thread(_fetch_public_servers)
+    me = next((s for s in servers if s.get("name") == name), None)
+    if me is None:
+        me = next((s for s in servers if s.get("public_base") == _server_public_base()), None)
+    rec = me or (dict(_SERVER_SELF) if _SERVER_SELF.get("name") == name else _server_identity())
+    lan_base = str(rec.get("lan_base") or "").strip()
+    parsed = urllib_parse.urlparse(lan_base)
+    return JSONResponse({
+        "ok": bool(lan_base),
+        "name": name,
+        "lan_base": lan_base,
+        "host": parsed.hostname or "",
+        "port": parsed.port or (443 if parsed.scheme == "https" else 80),
+        "public_base": rec.get("public_base") or _server_public_base(),
+        "version": rec.get("version") or _SERVER_VERSION,
+        "source": "public_registry" if me else "self_announce",
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
@@ -1717,6 +1767,47 @@ async def homepage(request: Request, sort: str = Query("time")):
                 modalEl.style.display = 'flex';
             }
 
+            // 磁力/网址粘贴后的下载确认：先弹窗，确认后才提交
+            function escapeHtml(t) {
+                return String(t == null ? '' : t).replace(/[&<>"']/g, function (c) {
+                    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+                });
+            }
+
+            var __lastLinkConfirm = '';
+            var __lastLinkAt = 0;
+            function showLinkConfirm(text) {
+                var nowMs = Date.now();
+                if (text === __lastLinkConfirm && nowMs - __lastLinkAt < 800) return;
+                __lastLinkConfirm = text; __lastLinkAt = nowMs;
+                const isMagnet = /^magnet:\?/i.test(text);
+                const prev = document.getElementById('linkConfirmModal');
+                if (prev) prev.remove();
+                const wrap = document.createElement('div');
+                wrap.id = 'linkConfirmModal';
+                wrap.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:9999';
+                wrap.innerHTML = '<div style="background:#161b22;color:#e6edf3;padding:20px 22px;border-radius:12px;max-width:560px;width:90%;border:1px solid #30363d;box-shadow:0 12px 40px rgba(0,0,0,.5)">'
+                    + '<div style="font-size:16px;font-weight:600;margin-bottom:10px">' + (isMagnet ? '添加磁力任务' : '下载这个链接') + '</div>'
+                    + '<div style="font-size:13px;line-height:1.6;word-break:break-all;color:#8b949e;max-height:140px;overflow:auto">' + escapeHtml(text) + '</div>'
+                    + '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">'
+                    + '<button type="button" id="linkConfirmCancel" style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:8px;padding:7px 14px;cursor:pointer">取消</button>'
+                    + '<button type="button" id="linkConfirmOk" style="background:#238636;color:#fff;border:0;border-radius:8px;padding:7px 16px;cursor:pointer">开始下载</button>'
+                    + '</div></div>';
+                document.body.appendChild(wrap);
+                var cancelBtn = wrap.querySelector('#linkConfirmCancel');
+                var okBtn = wrap.querySelector('#linkConfirmOk');
+                cancelBtn.onclick = function () { wrap.remove(); };
+                okBtn.onclick = function () { wrap.remove(); submitDlLink(text); };
+                // 默认不下载：焦点给「取消」，Esc/Enter 都按取消处理
+                setTimeout(function () { try { cancelBtn.focus(); } catch (e) {} }, 0);
+                wrap.addEventListener('keydown', function (ev) {
+                    if (ev.key === 'Escape') { ev.preventDefault(); wrap.remove(); }
+                    else if (ev.key === 'Enter' && document.activeElement !== okBtn) {
+                        ev.preventDefault(); wrap.remove();
+                    }
+                });
+            }
+
             function cancelPasteUpload() {
                 pastePendingFiles = null;
                 const modalEl = document.getElementById('pasteConfirmModal');
@@ -2507,28 +2598,68 @@ async def homepage(request: Request, sort: str = Query("time")):
                 return false;
             }
 
-            // 粘贴磁力链接 → 交给服务器用 libtorrent 下（进度和选文件在右上角「设置」里看）
-            async function submitMagnet(magnet) {
+            // 首页粘贴区：磁力链接走 libtorrent，http(s) 下载链接由服务器下载
+            // （进度和选文件在右上角「设置」里看；.torrent 直链会自动转成种子流程）
+            async function submitDlLink(raw) {
+                const target = (raw || '').trim();
                 const el = document.getElementById('formUploadStatus');
-                if (el) el.textContent = '已提交磁力任务，正在获取元数据…';
+                if (!target) return;
+                const isHttp = /^https?:\/\//i.test(target);
+                if (!isHttp && !/^magnet:\?/i.test(target)) {
+                    if (el) el.textContent = '只支持磁力链接（magnet:?）或 http(s) 直链';
+                    return;
+                }
+                if (el) el.textContent = isHttp ? '已提交直链下载任务…' : '已提交磁力任务，正在获取元数据…';
                 try {
                     const r = await fetch('/api/dl/magnet', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ magnet: magnet }),
+                        body: JSON.stringify(isHttp ? { url: target } : { magnet: target }),
                     });
                     const d = await r.json();
                     if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
-                    if (el) el.textContent = '已开始取元数据，进度和选文件都在右上角「设置」里';
+                    if (el) el.textContent = isHttp
+                        ? ('已开始下载' + (d.name ? '：' + d.name : '') + '，进度在右上角「设置」里')
+                        : '已开始取元数据，进度和选文件都在右上角「设置」里';
                     setTimeout(() => { if (el && el.textContent.indexOf('右上角') >= 0) el.textContent = ''; }, 8000);
                 } catch (err) {
-                    if (el) el.textContent = '磁力任务失败：' + err.message;
-                    else alert('磁力任务失败：' + err.message);
+                    if (el) el.textContent = '下载任务失败：' + err.message;
+                    else alert('下载任务失败：' + err.message);
                 }
             }
+            const submitMagnet = submitDlLink;   // 粘贴入口沿用旧名字
 
             // 页面任意位置粘贴：优先用 Entry API 还原文件夹结构；纯文本粘贴保持默认行为
             document.addEventListener('paste', async (e) => {
+                const tgt = e && e.target;
+
+                const editable = !!(tgt && (tgt.tagName === 'TEXTAREA' || tgt.tagName === 'INPUT'
+
+                        || tgt.isContentEditable
+
+                        || (tgt.closest && tgt.closest('textarea, input, [contenteditable="true"]'))));
+
+                const cb0 = (e && e.clipboardData) || window.clipboardData;
+
+                // 公告栏等文本输入框：链接照常粘进文本框，同时异步弹一次下载确认，不阻止默认粘贴
+
+                if (editable) {
+
+                    let t0 = '';
+
+                    try { t0 = (cb0 && cb0.getData && cb0.getData('text/plain')) || ''; } catch (err0) { t0 = ''; }
+
+                    const m0 = t0.match(/magnet:\?[^\s"']+/i);
+
+                    const u0 = m0 ? null : t0.match(/https?:\/\/[^\s"'<>]+/i);
+
+                    const link0 = m0 ? m0[0] : (u0 ? u0[0] : '');
+
+                    if (link0) setTimeout(function () { showLinkConfirm(link0); }, 0);
+
+                    return;
+
+                }
                 const cb = (e && e.clipboardData) || window.clipboardData;
                 if (!cb) return;
                 let entRes = null;
@@ -2544,13 +2675,20 @@ async def homepage(request: Request, sort: str = Query("time")):
                 }
                 const raw = collectPasteFiles(cb);
                 if (raw.length === 0) {
-                    // 没有文件：看看剪贴板里是不是磁力链接（文本粘贴默认行为照旧，不拦）
+                    // 没有文件：磁力链接或 http(s) 下载链接都直接交给下载器；
+                    // 其它纯文本不拦，保持浏览器默认粘贴行为
                     let text = '';
                     try { text = (cb.getData && cb.getData('text/plain')) || ''; } catch (err) { text = ''; }
                     const m = text.match(/magnet:\?[^\s"']+/i);
                     if (m) {
                         e.preventDefault();
-                        submitMagnet(m[0]);
+                        showLinkConfirm(m[0]);
+                    } else {
+                        const u = text.match(/https?:\/\/[^\s"'<>]+/i);
+                        if (u) {
+                            e.preventDefault();
+                            showLinkConfirm(u[0]);
+                        }
                     }
                     return;
                 }
@@ -2609,7 +2747,8 @@ async def homepage(request: Request, sort: str = Query("time")):
                 }
             }
 
-            function copyNoticeToClipboard() {
+
+        function copyNoticeToClipboard() {
                 try {
                     const contentEl = document.getElementById('notice-content');
                     const content = contentEl.value || '';
@@ -2655,9 +2794,153 @@ async def homepage(request: Request, sort: str = Query("time")):
                 }
             }
 
+            // 公告栏粘贴：统一走 append（不覆盖、不按光标插入），手机长按粘贴与
+            // 桌面 Ctrl+V 都落到这里；读不到 clipboardData 时再用异步剪贴板兜底。
+            function appendNoticeText(text) {
+                var el = document.getElementById('notice-content');
+                if (!el) return false;
+                var add = String(text == null ? '' : text);
+                if (!add) return false;
+                el.value = (el.value || '') + add;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                try {
+                    el.focus();
+                    el.setSelectionRange(el.value.length, el.value.length);
+                } catch (e) {}
+                var st = document.getElementById('formUploadStatus');
+                if (st) {
+                    st.textContent = '已追加粘贴内容';
+                    setTimeout(function () { st.textContent = ''; }, 1500);
+                }
+                return true;
+            }
+
+            function pasteClipboardIntoNotice() {
+                var st = document.getElementById('formUploadStatus');
+                if (!(navigator.clipboard && navigator.clipboard.readText)) {
+                    if (st) {
+                        st.textContent = '浏览器不支持读取剪贴板，请长按输入框选择粘贴';
+                        setTimeout(function () { st.textContent = ''; }, 2500);
+                    }
+                    return;
+                }
+                navigator.clipboard.readText().then(function (t) {
+                    if (!appendNoticeText(t) && st) {
+                        st.textContent = '剪贴板为空';
+                        setTimeout(function () { st.textContent = ''; }, 1500);
+                    }
+                }).catch(function () {
+                    if (st) {
+                        st.textContent = '未授权读取剪贴板，请长按输入框选择粘贴';
+                        setTimeout(function () { st.textContent = ''; }, 2500);
+                    }
+                });
+            }
+
             // Notice Board Logic
             document.addEventListener('DOMContentLoaded', () => {
                 const noticeArea = document.getElementById('notice-content');
+                // 公告栏粘贴超链接/磁力：文字照常粘进去，同时弹下载确认
+                if (noticeArea && !noticeArea.__noticePasteBound) {
+                    noticeArea.__noticePasteBound = true;
+                    // 手机 Chrome：软键盘常常不发 ctrlKey，按钮 + textarea 自身监听兜底
+                    if (!noticeArea.__noticeKeysV2) {
+                        noticeArea.__noticeKeysV2 = true;
+                        noticeArea.addEventListener('keydown', function (ev) {
+                            if (!(ev.ctrlKey || ev.metaKey)) return;
+                            var k = (ev.key || '').toLowerCase();
+                            if (k === 'x') {
+                                ev.preventDefault();
+                                if (typeof resetNotice === 'function') resetNotice();
+                                else noticeArea.value = '';
+                            } else if (k === 'c') {
+                                var sel = String(window.getSelection() || '');
+                                if (sel.trim()) return;
+                                ev.preventDefault();
+                                var text = noticeArea.value || '';
+                                if (navigator.clipboard && navigator.clipboard.writeText) {
+                                    navigator.clipboard.writeText(text).catch(function () {});
+                                }
+                            } else if (k === 'v') {
+                                // Ctrl+V：不阻止默认，优先让 paste 事件带 clipboardData；
+                                // 手机 Chrome / CDP 不发带数据的 paste 时，250ms 后读剪贴板兜底。
+                                noticeArea.__ctrlVPending = Date.now();
+                                setTimeout(function () {
+                                    if (noticeArea.__ctrlVPending) {
+                                        noticeArea.__ctrlVPending = 0;
+                                        pasteClipboardIntoNotice();
+                                    }
+                                }, 250);
+                            }
+                        });
+                    }
+                    // Ctrl+C：没有选中文字时直接复制公告栏
+                    if (!noticeArea.__noticeCopyBound) {
+                        noticeArea.__noticeCopyBound = true;
+                        noticeArea.__noticeCutBound = true;
+                        document.addEventListener('keydown', function (ev) {
+                            var key = (ev.key || '').toLowerCase();
+                            if (!(ev.ctrlKey || ev.metaKey)) return;
+                            if (key === 'x') {
+                                // Ctrl+X：清空公告栏（等同右上角 x）
+                                var t2 = ev.target || {};
+                                var inNotice2 = (t2 === noticeArea);
+                                if (!inNotice2 && (t2.tagName === 'TEXTAREA' || t2.tagName === 'INPUT' || t2.isContentEditable)) return;
+                                ev.preventDefault();
+                                if (typeof resetNotice === 'function') { resetNotice(); }
+                                else { noticeArea.value = ''; }
+                                var el2 = document.getElementById('formUploadStatus');
+                                if (el2) { el2.textContent = '公告栏已清空'; setTimeout(function () { el2.textContent = ''; }, 1500); }
+                                return;
+                            }
+                            if (key !== 'c') return;
+                            var t = ev.target || {};
+                            var inNotice = (t === noticeArea);
+                            if (!inNotice && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable)) return;
+                            var sel = (window.getSelection && String(window.getSelection())) || '';
+                            if (sel.trim()) return;   // 有选中文字就走浏览器默认复制
+                            var text = (noticeArea.value || '').trim();
+                            if (!text) return;
+                            ev.preventDefault();
+                            var done = function () {
+                                var el = document.getElementById('formUploadStatus');
+                                if (el) { el.textContent = '已复制公告栏内容'; setTimeout(function () { el.textContent = ''; }, 1500); }
+                            };
+                            if (navigator.clipboard && navigator.clipboard.writeText) {
+                                navigator.clipboard.writeText(text).then(done).catch(function () {});
+                            } else {
+                                var ta = document.createElement('textarea');
+                                ta.value = text; document.body.appendChild(ta); ta.select();
+                                try { document.execCommand('copy'); done(); } catch (e) {}
+                                document.body.removeChild(ta);
+                            }
+                        });
+                    }
+                    noticeArea.addEventListener('paste', function (ev) {
+                        var cb = ev.clipboardData || window.clipboardData;
+                        var t = '';
+                        if (cb) {
+                            try { t = cb.getData('text/plain') || ''; } catch (err) { t = ''; }
+                        }
+                        // paste 事件到了：取消 Ctrl+V 的兜底，避免追加两次
+                        noticeArea.__ctrlVPending = 0;
+                        if (!t) {
+                            // 手机 Chrome 有时 paste 事件里没有 clipboardData，改用异步读取
+                            ev.preventDefault();
+                            pasteClipboardIntoNotice();
+                            return;
+                        }
+                        // 统一 append：不按光标插入、不覆盖原公告
+                        ev.preventDefault();
+                        appendNoticeText(t);
+                        var mm = t.match(/magnet:\?[^\s"']+/i);
+                        var uu = mm ? null : t.match(/https?:\/\/[^\s"'<>]+/i);
+                        var link = mm ? mm[0] : (uu ? uu[0] : '');
+                        if (link && typeof showLinkConfirm === 'function') {
+                            setTimeout(function () { showLinkConfirm(link); }, 0);
+                        }
+                    }, true);
+                }
                 const statusIndicator = document.getElementById('ws-status-indicator');
                 
                 // WebSocket connection
@@ -2741,14 +3024,14 @@ async def homepage(request: Request, sort: str = Query("time")):
             });
         </script>
         <script>
-            // 下载/打开：先试宿主机本地地址 http://localhost:19082，不可用再回退域名 https://ocs.dimond.top
-            // 页面文字只展示域名 https://ocs.dimond.top；本地地址仅用于加速探测（二者指向同一服务）
-            // 回退必须用 https：页面本身是 https，向 http 域名发 XHR/fetch 会被浏览器按混合内容拦截。
-            var DOWNLOAD_HOST_PRIMARY = "__OCS_LOCAL_BASE__";
+            // 优先当前页 origin：手机/内网从哪个地址打开，上传和下载就回同一个地址。
+            // 只有在 origin 不可用时才回退到部署时的本地/公网地址。
+            var DOWNLOAD_HOST_PRIMARY = (window.location && window.location.origin
+                && window.location.origin !== "null")
+                ? window.location.origin : "__OCS_LOCAL_BASE__";
             var DOWNLOAD_HOST_FALLBACK = "__OCS_FALLBACK_BASE__";
 
-            // 上传/接口地址：先试 http://localhost:19082，不可达再回退域名 https://ocs.dimond.top
-            var OBS_HOSTS = [DOWNLOAD_HOST_PRIMARY, DOWNLOAD_HOST_FALLBACK];
+            var OBS_HOSTS = [DOWNLOAD_HOST_PRIMARY];
             var _obsBasePromise = null;
             function obsBase() {
                 if (!_obsBasePromise) {
@@ -3034,7 +3317,7 @@ async def homepage(request: Request, sort: str = Query("time")):
                         <input type="checkbox" id="hlsCronToggle">
                     </label>
                     <div class="sp-status" id="hlsCronStatus">读取中…</div>
-                    <!-- 磁力下载进度：主页 Ctrl+V 粘链接后，进度在这里看 -->
+                    <!-- 下载进度：磁力（含 .torrent 直链）和直链文件都在这里看 -->
                     <div id="dl-section" hidden>
                         <div class="sp-title" style="margin-top:14px">下载</div>
                         <div id="dl-list"></div>
@@ -3052,7 +3335,7 @@ async def homepage(request: Request, sort: str = Query("time")):
         </div>
 
         <div id="uploadZone" style="margin: 20px 0; padding: 30px; border: 2px dashed #ccc; background: #f9f9f9; text-align: center; border-radius: 8px; transition: border-color 0.3s, background 0.3s;">
-            <p style="font-size: 0.8em; margin: 0 0 10px 0; color: #999;">拖拽文件/文件夹到此处上传（文件夹可一次拖入多个），或在页面按 Ctrl+V / Cmd+V 粘贴上传</p>
+            <p style="font-size: 0.8em; margin: 0 0 10px 0; color: #999;">拖拽文件/文件夹到此处上传（文件夹可一次拖入多个），或在页面按 Ctrl+V / Cmd+V 粘贴上传；磁力链接和 http(s) 下载链接也可以直接粘贴</p>
             <p style="font-size: 0.8em; margin: 0 0 10px 0; color: #999;">文件托管上传： <code>curl --upload-file file.txt {url_head}/file.txt</code></p>
             <input type="file" id="formFile" onchange="uploadFiles(this.files)" style="display:none;" multiple>
             <!-- 文件夹上传：https/localhost 优先 showDirectoryPicker（一次一个目录）；webkitdirectory 为回退；弹窗内「继续添加文件夹」累积 -->
@@ -3147,15 +3430,17 @@ async def homepage(request: Request, sort: str = Query("time")):
         _updir = get_upload_dir()
         _apk_ok = os.path.exists(os.path.join(_updir, "ocs.apk"))
         _tv_ok = os.path.exists(os.path.join(_updir, "ocstv.apk"))
+        _key_ok = os.path.exists(os.path.join(_updir, "tvkeytest.apk"))
     except Exception:
-        _apk_ok = _tv_ok = False
+        _apk_ok = _tv_ok = _key_ok = False
     _links = []
     if _apk_ok:
         _links.append('<a id="app-download" href="/ocs.apk" download="ocs.apk" '
-                      'title="下载 ocs 安卓 App">app下载</a>')
+                      'title="下载 ocs 安卓版 App">安卓版</a>')
     if _tv_ok:
         _links.append('<a id="tv-download" href="/ocstv.apk" download="ocstv.apk" '
-                      'title="下载 ocs 电视版 App">TV版</a>')
+                      'title="下载 ocs 电视版 App（含无线显示）">TV版</a>')
+    # 按键探针（tvkeytest.apk）不放右上角，走文件列表里的「下载」那一项
     html = html.replace("__APP_DOWNLOAD__", "".join(_links))
     return HTMLResponse(content=html)
 
@@ -4092,10 +4377,10 @@ async def upload_file_put(filename: str, request: Request):
 # ============================================================================
 
 @app.get("/video")
-async def video_page():
+async def video_page(request: Request):
     """视频页面 - 使用静态文件。
     页面里 app.js 是静态文件，拿不到服务端模板替换，所以在这里注入 window.__OCS_CFG__：
-    hosts = 接口主机候选（优先宿主本地地址，失败回退对外域名），urlHead = 对外地址前缀。
+    hosts = 当前页面 origin；urlHead = 对外地址前缀。
     不注入的话 app.js 只能写死，换机器部署就会去拉别的机器的视频列表。"""
     static_dir = get_video_static_dir()
     index_path = os.path.join(static_dir, "index.html")
@@ -4103,11 +4388,15 @@ async def video_page():
         return HTMLResponse(content="<h1>Video page not found</h1>", status_code=404)
     with open(index_path, "r", encoding="utf-8") as f:
         html = f.read()
-    hosts = []
-    for h in (os.environ.get("OCS_LOCAL_BASE", "http://localhost:19082"), url_head):
-        h = (h or "").rstrip("/")
-        if h and h not in hosts:
-            hosts.append(h)
+    # 不再展示/回退外网域名：从哪个地址打开 video 就用哪个 origin
+    # 反向代理后面 request 是 http，Host 是公网域名时按 url_head 的 scheme 还原 https
+    host = request.headers.get("host") or request.url.netloc
+    public_host = urllib_parse.urlparse(url_head).netloc
+    scheme = (request.headers.get("x-forwarded-proto")
+              or ("https" if host == public_host and url_head.startswith("https")
+                  else request.url.scheme))
+    host_origin = "%s://%s" % (scheme, host) if host else ""
+    hosts = [host_origin] if host_origin else []
     cfg = '{"hosts": %s, "urlHead": %s}' % (json.dumps(hosts), json.dumps(url_head))
     inject = '<script>window.__OCS_CFG__ = %s;</script>' % cfg
     if "</head>" in html:
@@ -4475,6 +4764,296 @@ def _magnet_infohash(magnet: str) -> str:
     return ""
 
 
+# ── http(s) 直链 ─────────────────────────────────────────────────────────
+# 磁力之外的第二种来源：网页里贴一个 http(s) 链接。能当种子用的（.torrent）先抓下来
+# 交给 libtorrent，其余当普通文件落到 DL_ROOT。容器里没有 aria2c 时用进程内流式下载，
+# 有 aria2c 就先走已有的 _aria2_call RPC，不另起一套。
+_DL_UA = "Mozilla/5.0 (compatible; OCS-downloader/1.0)"
+_DL_TORRENT_MAX = 20 * 1024 * 1024
+_DL_CHUNK = 256 * 1024
+_HTTP_DL_LOCK = threading.Lock()
+_HTTP_DL_TASKS: Dict[str, dict] = {}       # gid -> 直链任务（和 libtorrent 任务分开存）
+
+
+def _http_probe(url: str):
+    """探测响应头（Content-Type / Content-Disposition）。
+
+    先 HEAD；有些服务（实测 18119 的下载接口）对 HEAD 直接 405，所以 HEAD 失败时
+    改用 GET + Range: bytes=0-0 只拿头，读到响应就关连接，不会把整个文件拉下来。"""
+    try:
+        req = urllib_request.Request(url, method="HEAD", headers={"User-Agent": _DL_UA})
+        with urllib_request.urlopen(req, timeout=20) as resp:
+            return (resp.headers.get("Content-Type") or ""), (resp.headers.get("Content-Disposition") or "")
+    except Exception:
+        pass
+    try:
+        req = urllib_request.Request(url, headers={"User-Agent": _DL_UA, "Range": "bytes=0-0"})
+        with urllib_request.urlopen(req, timeout=20) as resp:
+            return (resp.headers.get("Content-Type") or ""), (resp.headers.get("Content-Disposition") or "")
+    except Exception:
+        return "", ""
+
+
+def _safe_dl_name(raw: str) -> str:
+    """URL/头部给的名字 → 安全文件名：去掉路径分隔符、控制字符和开头的点。"""
+    name = unquote(os.path.basename((raw or "").replace("\\", "/"))).strip()
+    name = re.sub(r'[\x00-\x1f/\\:*?"<>|]', "_", name).strip().strip(".")
+    if not name or name in (".", ".."):
+        return ""
+    if len(name) > 120:
+        base, ext = os.path.splitext(name)
+        name = base[:max(1, 120 - len(ext))] + ext[:20]
+    return name
+
+
+def _cd_filename(value: str) -> str:
+    """从 Content-Disposition 取文件名：先 RFC 5987 的 filename*=utf-8''…，再 filename=…。
+
+    filename* 的值是 charset'lang'percent-encoded，按 RFC 5987 解出第三段再 unquote；
+    普通 filename 可能是带引号/不带引号两种写法。"""
+    if not value:
+        return ""
+    m = re.search(r"filename\*\s*=\s*\"?([^;\"]+)", value, re.I)
+    if m:
+        raw = m.group(1).strip()
+        parts = raw.split("'", 2)
+        if len(parts) == 3:
+            raw = parts[2]
+        name = unquote(raw).strip()
+        if name:
+            return name
+    m = re.search(r'filename\s*=\s*"([^"]*)"', value, re.I) or \
+        re.search(r"filename\s*=\s*\"?([^;\"]+)", value, re.I)
+    return unquote((m.group(1) if m else "").strip())
+
+
+def _is_torrent(url: str, content_type: str) -> bool:
+    """路径以 .torrent 结尾，或响应头说是 torrent，都按种子处理。"""
+    if (urllib_parse.urlparse(url).path or "").lower().endswith(".torrent"):
+        return True
+    ct = (content_type or "").split(";")[0].strip().lower()
+    return ct in ("application/x-bittorrent", "application/bittorrent")
+
+
+def _http_dl_update(gid: str, **fields) -> None:
+    with _HTTP_DL_LOCK:
+        task = _HTTP_DL_TASKS.get(gid)
+        if task:
+            task.update(fields)
+
+
+def _http_dl_attach_aria2(url: str, name: str, gid: str) -> bool:
+    """有 aria2c 就把直链交给它（复用 _aria2_call）；返回是否挂上。"""
+    if not shutil.which("aria2c"):
+        return False
+    try:
+        if not _ensure_aria2():
+            return False
+        agid = _aria2_call("aria2.addUri", [[url], {"dir": DL_ROOT, "out": name,
+                                                    "continue": "true", "auto-file-renaming": "false"}],
+                           timeout=8)
+    except Exception as exc:
+        log_line("[dl] aria2 接直链失败：%s" % exc)
+        return False
+    if not agid:
+        return False
+    _http_dl_update(gid, engine="aria2", aria2_gid=agid)
+    log_line("[dl] 直链已交给 aria2：%s" % url)
+    return True
+
+
+def _move_into_library(src: str, gid: str = "") -> dict:
+    """下载完成后把文件从 DL_ROOT 迁到 UPLOAD_DIR（页面列表读的就是这个目录）。
+
+    源可以是单文件，也可以是目录（torrent 解出来的 <子目录>/...），按相对 DL_ROOT 的
+    结构落盘；同名直接覆盖（下载是「最新一次为准」的语义，不再留 (1) 副本），覆盖前
+    记旧字节数。迁移失败只记 move_error，任务保持 done、文件留在 DL_ROOT。"""
+    upload_dir = get_upload_dir()
+    moved, errors = [], []
+    if not src or not os.path.exists(src):
+        return {"moved": moved, "errors": ["源文件不存在：%s" % src]}
+    if os.path.isdir(src):
+        paths = []
+        for root, _dirs, files in os.walk(src):
+            for fn in files:
+                if not fn.endswith(".part"):        # 半成品不迁
+                    paths.append(os.path.join(root, fn))
+    else:
+        paths = [] if src.endswith(".part") else [src]
+    for path in paths:
+        try:
+            rel_dir = os.path.dirname(os.path.relpath(path, DL_ROOT))
+            target_dir = upload_dir if rel_dir in ("", ".") else os.path.join(upload_dir, rel_dir)
+            os.makedirs(target_dir, exist_ok=True)
+            dest = os.path.join(target_dir, os.path.basename(path))
+            old_size = os.path.getsize(dest) if os.path.exists(dest) else -1
+            if old_size < 0:
+                shutil.move(path, dest)
+            else:
+                try:
+                    os.replace(path, dest)          # 同文件系统：原子替换
+                except OSError:
+                    os.remove(dest)                 # 跨挂载点：删旧的再搬
+                    shutil.move(path, dest)
+            size = os.path.getsize(dest)
+            moved.append(os.path.relpath(dest, upload_dir))
+            if old_size >= 0:
+                log_line("[dl] 覆盖同名文件：%s（旧 %d → 新 %d）" % (dest, old_size, size))
+            else:
+                log_line("[dl] 已移入文件列表：%s（%d 字节）" % (dest, size))
+        except Exception as exc:
+            errors.append("%s: %s" % (path, exc))
+            log_line("[dl] 移入文件列表失败：%s（%s）" % (path, exc))
+    if os.path.isdir(src):
+        shutil.rmtree(src, ignore_errors=True)      # 空目录一并清掉
+    if gid:
+        if moved:
+            _http_dl_update(gid, moved_to=moved[0] if len(moved) == 1 else moved)
+        if errors:
+            _http_dl_update(gid, move_error="; ".join(errors))
+    return {"moved": moved, "errors": errors}
+
+
+def _http_dl_worker(gid: str) -> None:
+    """进程内流式下载：分块写 .part，完成后原子改名（没有 aria2 时的兜底）。"""
+    with _HTTP_DL_LOCK:
+        task = _HTTP_DL_TASKS.get(gid)     # 持有任务引用：取消时写进去的 cancelled 才看得见
+    if not task:
+        return
+    url, dest = task.get("url") or "", task.get("dest") or ""
+    part = dest + ".part"
+    done, started, last = 0, time.time(), 0.0
+    try:
+        req = urllib_request.Request(url, headers={"User-Agent": _DL_UA, "Accept": "*/*"})
+        with urllib_request.urlopen(req, timeout=60) as resp, open(part, "wb") as fh:
+            total = int(resp.headers.get("Content-Length") or 0)
+            _http_dl_update(gid, total=total, status="active")
+            while True:
+                chunk = resp.read(_DL_CHUNK)
+                if not chunk:
+                    break
+                if task.get("cancelled"):
+                    break
+                fh.write(chunk)
+                done += len(chunk)
+                now = time.time()
+                if now - last >= 0.5:
+                    _http_dl_update(gid, completed=done, speed=int(done / max(now - started, 0.001)))
+                    last = now
+        if task.get("cancelled"):
+            try:
+                os.unlink(part)
+            except OSError:
+                pass
+            with _HTTP_DL_LOCK:
+                _HTTP_DL_TASKS.pop(gid, None)
+            log_line("[dl] 直链下载已取消：%s" % url)
+            return
+        os.replace(part, dest)
+        size = os.path.getsize(dest)
+        _http_dl_update(gid, completed=size, total=size or task.get("total") or 0,
+                        percent=100.0, speed=0, done=True, status="done",
+                        phase="done", files=[os.path.basename(dest)])
+        log_line("[dl] 直链下载完成：%s（%d 字节）" % (dest, size))
+        _move_into_library(dest, gid)          # 下完立刻进页面文件列表
+        if os.path.splitext(dest)[1].lower() in DL_VIDEO_EXT:
+            try:
+                build_video_index()      # 新视频立刻出现在列表里
+            except Exception:
+                pass
+    except Exception as exc:
+        try:
+            os.unlink(part)
+        except OSError:
+            pass
+        _http_dl_update(gid, done=True, status="error", error=str(exc), speed=0)
+        log_line("[dl] 直链下载失败 %s：%s" % (url, exc))
+
+
+def _http_dl_start(url: str, name: str) -> dict:
+    """普通文件：占一个唯一落盘名，再决定交给 aria2 还是进程内下载。"""
+    os.makedirs(DL_ROOT, exist_ok=True)
+    dest = _unique_dest(DL_ROOT, name)
+    gid = "http-" + uuid.uuid4().hex[:10]
+    task = {"gid": gid, "name": os.path.basename(dest), "url": url, "dest": dest,
+            "dir": DL_ROOT, "status": "active", "phase": "active", "done": False,
+            "error": "", "total": 0, "completed": 0, "speed": 0, "seeders": 0,
+            "connections": 1, "files": [], "started": time.time(), "engine": "inproc"}
+    with _HTTP_DL_LOCK:
+        _HTTP_DL_TASKS[gid] = task
+    if _http_dl_attach_aria2(url, os.path.basename(dest), gid):
+        return {"ok": True, "gid": gid, "name": task["name"], "kind": "file", "engine": "aria2"}
+    threading.Thread(target=_http_dl_worker, args=(gid,), daemon=True, name="http-dl").start()
+    log_line("[dl] 直链开始下载：%s → %s" % (url, dest))
+    return {"ok": True, "gid": gid, "name": task["name"], "kind": "file", "engine": "inproc"}
+
+
+def _http_dl_list() -> List[dict]:
+    """给 /api/dl/list 用的直链任务快照（字段和 libtorrent 任务对齐）。"""
+    with _HTTP_DL_LOCK:
+        snapshot = [dict(t) for t in sorted(_HTTP_DL_TASKS.values(),
+                                            key=lambda t: t.get("started", 0), reverse=True)[:12]]
+    for t in snapshot:
+        if t.get("engine") == "aria2" and not t.get("done"):
+            info = _aria2_call("aria2.tellStatus",
+                               [t.get("aria2_gid"),
+                                ["status", "totalLength", "completedLength", "downloadSpeed", "errorMessage"]],
+                               timeout=2)
+            if isinstance(info, dict):
+                t["status"] = info.get("status") or t.get("status")
+                t["total"] = int(info.get("totalLength") or 0)
+                t["completed"] = int(info.get("completedLength") or 0)
+                t["speed"] = int(info.get("downloadSpeed") or 0)
+                t["error"] = info.get("errorMessage") or ""
+                if t["status"] == "complete":
+                    if not t.get("moved"):          # aria2 下完也要进页面文件列表，且只迁一次
+                        _move_into_library(t.get("dest") or os.path.join(DL_ROOT, t.get("name") or ""),
+                                           t["gid"])
+                        _http_dl_update(t["gid"], moved=True)
+                    t.update(done=True, status="done", phase="done", percent=100.0,
+                             files=[t.get("name") or ""])
+                _http_dl_update(t["gid"], total=t["total"], completed=t["completed"],
+                                speed=t["speed"], status=t["status"], done=t.get("done", False),
+                                error=t["error"])
+        total = t.get("total") or 0
+        t["percent"] = round(100.0 * (t.get("completed") or 0) / total, 1) if total else 0
+        t.pop("url", None)
+        t.pop("dest", None)
+    return snapshot
+
+
+def _dl_http(url: str) -> dict:
+    """http(s) 直链入口：torrent 交给 libtorrent，其它当普通文件下载。"""
+    ctype, cdisp = _http_probe(url)
+    if _is_torrent(url, ctype):
+        req = urllib_request.Request(url, headers={"User-Agent": _DL_UA})
+        with urllib_request.urlopen(req, timeout=60) as resp:
+            data = resp.read(_DL_TORRENT_MAX + 1)
+        if len(data) > _DL_TORRENT_MAX:
+            return {"ok": False, "error": "torrent 文件超过 20MB，拒绝下载"}
+        if not data.startswith(b"d"):
+            return {"ok": False, "error": "下载到的内容不是有效的 torrent 文件"}
+        os.makedirs(DL_ROOT, exist_ok=True)
+        tmp = os.path.join(DL_ROOT, ".dl-%s.torrent" % uuid.uuid4().hex[:10])
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            res = downloader.add_torrent_file(tmp)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        if res.get("ok"):
+            res["kind"] = "torrent"
+            log_line("[dl] torrent 直链已交给 libtorrent：%s → %s" % (url, res.get("gid")))
+        return res
+    name = _safe_dl_name(_cd_filename(cdisp)) or _safe_dl_name(urllib_parse.urlparse(url).path)
+    if not name:
+        name = "download-%s" % time.strftime("%Y%m%d-%H%M%S")
+    return _http_dl_start(url, name)
+
+
 def _dl_watcher():
     """后台线程：没人看页面时也要把下完的任务收尾；顺便看住 aria2c（挂了就拉起来）。"""
     while True:
@@ -4491,25 +5070,44 @@ def _dl_watcher():
 
 @app.post("/api/dl/magnet")
 async def dl_magnet(request: Request):
-    """网页粘一个 magnet 链接：交给进程内的 libtorrent 抓元数据。"""
+    """网页粘一个下载链接：磁力走进程内 libtorrent，http(s) 直链落到 DL_ROOT。
+
+    字段兼容三种写法：{"magnet": "magnet:?..."}、{"url": "https://..."}、
+    {"magnet": "https://..."}（老调用只发 magnet，新调用发 url）。"""
     try:
         body = await request.json()
     except Exception:
         body = {}
-    magnet = (body.get("magnet") or "").strip() if isinstance(body, dict) else ""
-    if not magnet.lower().startswith("magnet:?"):
-        return JSONResponse({"ok": False, "error": "不是磁力链接"}, status_code=400)
-    if "&tr=" not in magnet and "?tr=" not in magnet:
-        magnet += "".join("&tr=" + quote(t, safe="") for t in DL_DEFAULT_TRACKERS)
-        log_line("[dl] 磁力链接没带 tracker，补了 %d 个公共 tracker" % len(DL_DEFAULT_TRACKERS))
-    try:
-        res = await asyncio.to_thread(downloader.add, magnet)
-    except Exception as exc:
-        log_line("[dl] 添加失败：%s" % exc)
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
-    if not res.get("ok"):
-        return JSONResponse(res, status_code=502)
-    return JSONResponse(res)
+    if not isinstance(body, dict):
+        body = {}
+    target = (body.get("url") or body.get("magnet") or "").strip()
+    low = target.lower()
+    if low.startswith("magnet:?"):
+        magnet = target
+        if "&tr=" not in magnet and "?tr=" not in magnet:
+            magnet += "".join("&tr=" + quote(t, safe="") for t in DL_DEFAULT_TRACKERS)
+            log_line("[dl] 磁力链接没带 tracker，补了 %d 个公共 tracker" % len(DL_DEFAULT_TRACKERS))
+        try:
+            res = await asyncio.to_thread(downloader.add, magnet)
+        except Exception as exc:
+            log_line("[dl] 添加失败：%s" % exc)
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+        if not res.get("ok"):
+            return JSONResponse(res, status_code=502)
+        res["kind"] = "magnet"
+        return JSONResponse(res)
+    if low.startswith("http://") or low.startswith("https://"):
+        try:
+            res = await asyncio.to_thread(_dl_http, target)
+        except Exception as exc:
+            log_line("[dl] 直链处理失败 %s：%s" % (target, exc))
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+        if not res.get("ok"):
+            return JSONResponse(res, status_code=502)
+        return JSONResponse(res)
+    return JSONResponse({"ok": False,
+                         "error": "不支持的链接：只支持 magnet:? 磁力链接和 http:// / https:// 直链"},
+                        status_code=400)
 
 
 @app.post("/api/dl/start")
@@ -4535,8 +5133,10 @@ async def dl_start(request: Request):
 
 @app.get("/api/dl/list")
 async def dl_list():
-    """下载进度：给设置页轮询（状态由下载线程实时维护）。"""
-    return JSONResponse(await asyncio.to_thread(downloader.list_tasks))
+    """下载进度：给设置页轮询（libtorrent 磁力任务 + 直链任务合并返回）。"""
+    data = await asyncio.to_thread(downloader.list_tasks)
+    tasks = _http_dl_list() + (data.get("tasks") or [])
+    return JSONResponse({"ok": True, "tasks": tasks})
 
 
 @app.post("/api/dl/cancel")
@@ -4550,6 +5150,11 @@ async def dl_cancel(request: Request):
     if not gid:
         return JSONResponse({"ok": False, "error": "缺 gid"}, status_code=400)
     await asyncio.to_thread(downloader.cancel, gid)
+    with _HTTP_DL_LOCK:
+        http_task = _HTTP_DL_TASKS.get(gid)
+        if http_task is not None:
+            http_task["cancelled"] = True         # 工作线程看到标记会删掉 .part 并退出
+            _HTTP_DL_TASKS.pop(gid, None)
     return JSONResponse({"ok": True})
 
 
@@ -4730,19 +5335,443 @@ _CAST_LAST_SEEN = 0.0
 # 电视真正开始播放后回执的 seq：网页只有看到 acked >= 自己发的 seq 才显示「已投屏」
 _CAST_ACK = 0
 
+# 电视端长轮询：电视只发一个 /api/cast/wait 请求挂着，服务器有变化立刻回。
+# 比每 3 秒轮询省流量、也比服务器主动推更可靠（8.x 在 NAT 后面，服务器推不进去）。
+_CAST_WAITERS: "set[asyncio.Queue]" = set()
+# 电视主动连上来的 WebSocket（电视在 NAT 后面，只能它拨号，服务器顺着这条连接回推）
+_TV_WS: "set" = set()
+
+
+def _cast_broadcast(event: dict) -> None:
+    """把事件发给所有挂着的长轮询连接和 WebSocket（非阻塞）。"""
+    for q in list(_CAST_WAITERS):
+        try:
+            q.put_nowait(event)
+        except Exception:
+            pass
+    if _TV_WS:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for ws in list(_TV_WS):
+            loop.create_task(_ws_send_safe(ws, event))
+
+
+async def _ws_send_safe(ws, event: dict) -> None:
+    try:
+        await ws.send_json(event)
+    except Exception:
+        _TV_WS.discard(ws)
+
+
+@app.websocket("/ws/tv")
+async def tv_ws(ws: WebSocket):
+    """电视主动拨号的长连接：连上就视为在线，服务器顺着它推送投屏指令与进度。
+
+    NAT 只挡服务器→电视，电视→服务器的出站连接是通的，所以由电视发起。
+    """
+    global _CAST_LAST_SEEN
+    await ws.accept()
+    _TV_WS.add(ws)
+    ip = ws.client.host if ws.client else ""
+    _CAST_LAST_SEEN = time.time()
+    _TV_PROBE_CACHE["at"] = time.time()
+    _TV_PROBE_CACHE["tv"] = {"ip": ip, "port": 18099, "name": "ws", "ver": "ws"}
+    log_line("[cast] 电视 WebSocket 已连接：%s" % ip)
+    try:
+        with _CAST_LOCK:
+            snap = dict(_CAST_STATE)
+        if snap.get("file"):
+            await ws.send_json(dict({"type": "cast"}, **snap))
+        while True:
+            txt = await ws.receive_text()
+            _CAST_LAST_SEEN = time.time()
+            if txt and ("ack" in txt):
+                pass
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        log_line("[cast] WebSocket 异常：%s" % exc)
+    finally:
+        _TV_WS.discard(ws)
+        log_line("[cast] 电视 WebSocket 断开：%s" % ip)
+
 # 电视地址：服务器「按需探测」而不是让电视定时上报。
 # 电视上只开一个固定端口（18099），服务器要知道在线与否就 GET /ping 一次；待机零流量。
 # 地址来源优先级：环境变量 OCS_TV_HOSTS > 上次上报/探测成功的地址（落盘）> 旧版 App 的心跳。
+# 电视注册表（新方案，唯一来源）：TV App 启动时 + 每 5 分钟向 OCS 公网 /api/tv/announce 报到；
+# 所有 OCS 服务端只从 OCS 公网 /api/tv/registry 拉地址（缓存 60 秒）。
+# 不做局域网扫描，也不使用本地落盘/固定网段兜底；查询失败就等下一轮。
 _TV_PORT_DEFAULT = 18099
-_TV_HOSTS_ENV = [h.strip() for h in os.environ.get("OCS_TV_HOSTS", "").split(",") if h.strip()]
-_TV_REGISTRY: Dict[str, dict] = {}      # 旧版 App（<=1.5）每 10 秒上报，仍然兼容
+_TV_PUBLIC_BASE = os.environ.get("OCS_TV_PUBLIC_BASE", "https://ocs.dimond.top").rstrip("/")
+_TV_REGISTRY_URL = _TV_PUBLIC_BASE + "/api/tv/registry"
+_TV_ANNOUNCE_URL = _TV_PUBLIC_BASE + "/api/tv/announce"
+_TV_REGISTRY: Dict[str, dict] = {}      # 本机直接收到的报到（公网实例是注册表数据源）
 _TV_REGISTRY_LOCK = threading.Lock()
-_TV_TTL = 45.0
+_TV_REGISTRY_IO_LOCK = threading.Lock() # 落盘串行化，避免两个报到同时写坏 json
+_TV_REGISTRY_LOADED = {"done": False}   # 启动时从 logs/tv_registry.json 只加载一次
+_TV_TTL = 900.0                         # 15 分钟：电视 5 分钟一次心跳，掉线后最多 15 分钟仍可查
+_TV_PUBLIC_CACHE_TTL = 60.0             # 公网注册表缓存 60 秒，避免每次 cast 都请求
+_TV_PUBLIC_CACHE = {"at": 0.0, "tvs": [], "error": None}
+_TV_PUBLIC_LOCK = threading.Lock()
+_TV_PUBLIC_LAST = {"key": None}
 _TV_PROBE_TTL = 3.0                     # 探测结果缓存：网页 5 秒一问，实际最多 3 秒探一次
 _TV_PROBE_TIMEOUT = 0.6
 _TV_PROBE_CACHE = {"at": 0.0, "tv": None}
+_TV_LAST_OK = {"at": 0.0, "tv": None}   # 最近一次探测成功，短暂宽限避免状态闪烁
 _TV_PROBE_LOCK = threading.Lock()
-_TV_STATE_PATH = os.path.join(LOG_DIR or ".", "tv_address.json")
+
+
+def _valid_tv_ip(ip: str) -> bool:
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip or ""):
+        return False
+    try:
+        return all(0 <= int(part) <= 255 for part in ip.split("."))
+    except Exception:
+        return False
+
+
+def _tv_registry_disk_path() -> str:
+    """电视注册表落盘路径：logs/tv_registry.json（LOG_DIR 与 server.log 相同）。"""
+    return os.path.join(LOG_DIR, "tv_registry.json")
+
+
+def _tv_registry_row(rec: dict, now: float) -> Optional[dict]:
+    """把一条磁盘/内存记录规整成稳定结构；IP 非法或已过 TTL 返回 None。"""
+    if not isinstance(rec, dict):
+        return None
+    ip = str(rec.get("ip") or "").strip()
+    if not _valid_tv_ip(ip):
+        return None
+    try:
+        port = int(rec.get("port") or _TV_PORT_DEFAULT)
+    except (TypeError, ValueError):
+        port = _TV_PORT_DEFAULT
+    if not (1 <= port <= 65535):
+        port = _TV_PORT_DEFAULT
+    raw_seen = rec.get("last_seen")
+    if raw_seen is None:
+        raw_seen = rec.get("last_seen_ts")
+    try:
+        seen_at = float(raw_seen or 0)
+    except (TypeError, ValueError):
+        seen_at = 0.0
+    if seen_at <= 0 or now - seen_at > _TV_TTL:
+        return None
+    return {"ip": ip, "port": port,
+            "name": str(rec.get("name") or "")[:64],
+            "ver": str(rec.get("ver") or "")[:32],
+            "last_seen": seen_at}
+
+
+def _tv_registry_load_from_disk() -> int:
+    """启动时把磁盘注册表读回内存；只保留 TTL 内的合法记录，绝不扫网段。"""
+    path = _tv_registry_disk_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        log_line("[cast] 电视注册表磁盘文件不存在，从空表开始：%s" % path)
+        return 0
+    except Exception as exc:
+        log_line("[cast] 读取电视注册表失败（%s）：%s；从空表开始" % (path, exc))
+        return 0
+    records = data.get("tvs") if isinstance(data, dict) else data
+    if not isinstance(records, list):
+        records = []
+    now = time.time()
+    loaded: Dict[str, dict] = {}
+    for rec in records:
+        row = _tv_registry_row(rec, now)
+        if row is not None:
+            loaded["%s:%d" % (row["ip"], row["port"])] = row
+    with _TV_REGISTRY_LOCK:
+        _TV_REGISTRY.clear()
+        _TV_REGISTRY.update(loaded)
+    log_line("[cast] 已从磁盘加载电视注册表 %d 条（TTL %ds）：%s" % (
+        len(loaded), int(_TV_TTL),
+        ", ".join("%s:%s" % (r["ip"], r["port"]) for r in loaded.values()) or "-"))
+    return len(loaded)
+
+
+def _ensure_tv_registry_loaded() -> None:
+    """幂等加载：启动时调用；registry/presence 首次读取也会兜底调用。"""
+    if _TV_REGISTRY_LOADED["done"]:
+        return
+    with _TV_REGISTRY_IO_LOCK:
+        if _TV_REGISTRY_LOADED["done"]:
+            return
+        _tv_registry_load_from_disk()
+        _TV_REGISTRY_LOADED["done"] = True
+
+
+def _tv_registry_persist() -> None:
+    """把当前内存注册表原子写入 logs/tv_registry.json；失败只记日志，不影响报到。"""
+    path = _tv_registry_disk_path()
+    with _TV_REGISTRY_IO_LOCK:
+        now = time.time()
+        with _TV_REGISTRY_LOCK:
+            rows = []
+            for rec in _TV_REGISTRY.values():
+                row = _tv_registry_row(rec, now)
+                if row is not None:
+                    rows.append(row)
+        payload = {"updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                   "ttl_sec": int(_TV_TTL), "tvs": rows}
+        tmp = path + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except Exception as exc:
+            log_line("[cast] 写电视注册表失败（%s）：%s" % (path, exc))
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _fetch_public_tv_registry(force: bool = False) -> list:
+    """从 OCS 公网注册表拉电视列表，缓存 60 秒；失败也缓存空列表，绝不转去扫网段。"""
+    now = time.time()
+    with _TV_PUBLIC_LOCK:
+        if not force and now - _TV_PUBLIC_CACHE["at"] < _TV_PUBLIC_CACHE_TTL:
+            return [dict(t) for t in _TV_PUBLIC_CACHE["tvs"]]
+        tvs, error = [], None
+        try:
+            req = urllib_request.Request(_TV_REGISTRY_URL, headers={
+                "Accept": "application/json", "User-Agent": "ocs-tv-registry/1.0"})
+            with urllib_request.urlopen(req, timeout=4.0) as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                raise ValueError("bad registry payload")
+            for rec in (data.get("tvs") or []):
+                if not isinstance(rec, dict):
+                    continue
+                ip = str(rec.get("ip") or "").strip()
+                if not _valid_tv_ip(ip):
+                    continue
+                try:
+                    port = int(rec.get("port") or _TV_PORT_DEFAULT)
+                except (TypeError, ValueError):
+                    port = _TV_PORT_DEFAULT
+                tvs.append({"ip": ip, "port": port,
+                            "name": str(rec.get("name") or "")[:64],
+                            "ver": str(rec.get("ver") or "")[:32],
+                            "last_seen": rec.get("last_seen"),
+                            "age_sec": rec.get("age_sec")})
+        except Exception as exc:
+            error = str(exc)
+        _TV_PUBLIC_CACHE.update({"at": time.time(), "tvs": tvs, "error": error})
+        key = ("err:" + error) if error else "ok:" + ",".join(
+            "%s:%s" % (t["ip"], t["port"]) for t in tvs)
+        if key != _TV_PUBLIC_LAST["key"]:
+            _TV_PUBLIC_LAST["key"] = key
+            if error:
+                log_line("[cast] 公网电视注册表查询失败（%s）：%s；等下一轮，不扫网段" % (_TV_REGISTRY_URL, error))
+            elif tvs:
+                log_line("[cast] 公网电视注册表：%s" % ", ".join(
+                    "%s:%s" % (t["ip"], t["port"]) for t in tvs))
+            else:
+                log_line("[cast] 公网电视注册表为空（电视 App 尚未报到）")
+        return [dict(t) for t in tvs]
+
+
+def _dedupe_hosts(hosts) -> list:
+    seen, out = set(), []
+    for host in hosts:
+        h = str(host or "").strip()
+        if not h or h in seen:
+            continue
+        seen.add(h)
+        out.append(h)
+    return out
+
+# ============================================================================
+# 服务端内网地址注册表（唯一来源：OCS 公网 /api/servers）
+# 每个实例启动时 + 每 5 分钟上报 {name, lan_base, public_base, version, at}；
+# 读取别人的内网地址也只走公网，缓存 60 秒；失败就等下一轮，不扫网段、不读固定 IP。
+# ============================================================================
+_SERVER_REGISTRY_URL = _TV_PUBLIC_BASE + "/api/servers"
+_SERVER_ANNOUNCE_URL = _TV_PUBLIC_BASE + "/api/servers/announce"
+_SERVER_VERSION = os.environ.get("OCS_SERVER_VERSION") or "1.0"
+_SERVER_TTL = 900.0
+_SERVER_CACHE_TTL = 60.0
+_SERVER_ANNOUNCE_INTERVAL = 300.0
+_SERVER_CACHE = {"at": 0.0, "servers": [], "error": None}
+_SERVER_CACHE_LOCK = threading.Lock()
+_SERVER_CACHE_LAST = {"key": None}
+_SERVER_SELF = {"name": "", "lan_base": "", "public_base": "", "version": _SERVER_VERSION, "at": ""}
+_SERVER_ANNOUNCE_STARTED = {"done": False}
+_SERVER_REGISTRY: Dict[str, dict] = {}
+_SERVER_REGISTRY_LOCK = threading.Lock()
+
+
+def _server_name() -> str:
+    return (os.environ.get("OCS_SERVER_NAME") or os.environ.get("SITE_NAME") or "ocs").strip()[:64]
+
+
+def _server_public_base() -> str:
+    return (os.environ.get("OCS_PUBLIC_BASE") or url_head).rstrip("/")
+
+
+def _read_lan_base() -> str:
+    """读宿主机任务每分钟写入的 lan_base.txt（19082/19086）。
+
+    host-network 容器（202）没有这个文件时，用 UDP connect 让内核选出口网卡，
+    取本机地址；仍然不扫描。bridge 容器取到 172.x 时返回空，等宿主机任务写文件。
+    """
+    candidates = [
+        os.path.join(os.getcwd(), "lan_base.txt"),
+        "/data/lan_base.txt",
+        os.path.join(os.path.dirname(__file__), "..", "..", "lan_base.txt"),
+    ]
+    for path in candidates:
+        try:
+            if os.path.isfile(path):
+                base = open(path, encoding="utf-8").read().strip()
+                if base.startswith("http://") or base.startswith("https://"):
+                    return base.rstrip("/")
+        except OSError:
+            pass
+    env = (os.environ.get("OCS_LAN_BASE") or "").strip()
+    if env.startswith("http://") or env.startswith("https://"):
+        return env.rstrip("/")
+    try:
+        import socket as _socket
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        try:
+            # UDP connect 不发包，只让内核按默认路由选一个本机地址
+            sock.connect(("223.5.5.5", 53))
+            ip = sock.getsockname()[0]
+        finally:
+            sock.close()
+        if ip and not ip.startswith(("127.", "169.254.", "172.", "192.168.65.")):
+            return "http://%s:%d" % (ip, PORT)
+    except Exception:
+        pass
+    return ""
+
+
+def _server_identity() -> dict:
+    return {
+        "name": _server_name(),
+        "lan_base": _read_lan_base(),
+        "public_base": _server_public_base(),
+        "version": _SERVER_VERSION,
+    }
+
+
+def _fetch_public_servers(force: bool = False) -> list:
+    """读 OCS 公网服务注册表，缓存 60 秒；失败缓存空列表，等下一轮。"""
+    now = time.time()
+    with _SERVER_CACHE_LOCK:
+        if not force and now - _SERVER_CACHE["at"] < _SERVER_CACHE_TTL:
+            return [dict(s) for s in _SERVER_CACHE["servers"]]
+        servers, error = [], None
+        try:
+            req = urllib_request.Request(_SERVER_REGISTRY_URL, headers={
+                "Accept": "application/json", "User-Agent": "ocs-server-registry/1.0"})
+            with urllib_request.urlopen(req, timeout=4.0) as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                raise ValueError("bad servers payload")
+            for rec in (data.get("servers") or []):
+                if not isinstance(rec, dict):
+                    continue
+                name = str(rec.get("name") or "").strip()[:64]
+                if not name:
+                    continue
+                servers.append({
+                    "name": name,
+                    "lan_base": str(rec.get("lan_base") or "").strip()[:200],
+                    "public_base": str(rec.get("public_base") or "").strip()[:200],
+                    "version": str(rec.get("version") or "")[:32],
+                    "last_seen": rec.get("last_seen"),
+                    "age_sec": rec.get("age_sec"),
+                })
+        except Exception as exc:
+            error = str(exc)
+        _SERVER_CACHE.update({"at": time.time(), "servers": servers, "error": error})
+        key = ("err:" + error) if error else "ok:" + ",".join(
+            "%s=%s" % (s["name"], s["lan_base"]) for s in servers)
+        if key != _SERVER_CACHE_LAST["key"]:
+            _SERVER_CACHE_LAST["key"] = key
+            if error:
+                log_line("[servers] 公网服务注册表查询失败（%s）：%s；等下一轮" % (_SERVER_REGISTRY_URL, error))
+            else:
+                log_line("[servers] 公网服务注册表：%s" % ", ".join(
+                    "%s=%s" % (s["name"], s["lan_base"] or "-") for s in servers))
+        return [dict(s) for s in servers]
+
+
+def _announce_server_once() -> bool:
+    payload = _server_identity()
+    payload["at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib_request.Request(_SERVER_ANNOUNCE_URL, data=data, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib_request.urlopen(req, timeout=5.0) as resp:
+            if not (200 <= resp.status < 300):
+                raise ValueError("HTTP %s" % resp.status)
+    except Exception as exc:
+        log_line("[servers] 公网服务注册上报失败（等 5 分钟重试）：%s" % exc)
+        return False
+    _SERVER_SELF.update(payload)
+    log_line("[servers] 已上报 %s lan=%s public=%s" % (
+        payload["name"], payload["lan_base"] or "-", payload["public_base"]))
+    return True
+
+
+def _start_server_announcer() -> None:
+    """启动后台线程：立即上报一次，之后每 5 分钟一次；不阻塞请求。"""
+    if _SERVER_ANNOUNCE_STARTED["done"]:
+        return
+    _SERVER_ANNOUNCE_STARTED["done"] = True
+
+    def _loop():
+        while True:
+            try:
+                _announce_server_once()
+            except Exception as exc:
+                log_line("[servers] 上报线程异常：%s" % exc)
+            time.sleep(_SERVER_ANNOUNCE_INTERVAL)
+
+    threading.Thread(target=_loop, name="server-registry-announce", daemon=True).start()
+
+
+def _prune_server_registry(now=None) -> None:
+    now = now or time.time()
+    with _SERVER_REGISTRY_LOCK:
+        for key, rec in list(_SERVER_REGISTRY.items()):
+            if now - (rec.get("last_seen") or 0) > _SERVER_TTL:
+                _SERVER_REGISTRY.pop(key, None)
+
+
+def _server_registry_snapshot() -> list:
+    now = time.time()
+    _prune_server_registry(now)
+    out = []
+    with _SERVER_REGISTRY_LOCK:
+        for rec in list(_SERVER_REGISTRY.values()):
+            seen_at = rec.get("last_seen") or 0
+            out.append({
+                "name": rec.get("name") or "",
+                "lan_base": rec.get("lan_base") or "",
+                "public_base": rec.get("public_base") or "",
+                "version": rec.get("version") or "",
+                "at": rec.get("at") or "",
+                "last_seen": datetime.fromtimestamp(seen_at).isoformat(timespec="seconds"),
+                "last_seen_ts": round(seen_at, 3),
+                "age_sec": int(max(0.0, now - seen_at)),
+            })
+    out.sort(key=lambda r: r["name"])
+    return out
 
 
 def _split_host(host: str):
@@ -4758,62 +5787,30 @@ def _split_host(host: str):
             return ip.strip(), _TV_PORT_DEFAULT
     return host, _TV_PORT_DEFAULT
 
-
-def _load_saved_tvs() -> list:
-    """记住过的电视地址（可能有几台：投影仪、手机上装的测试端）。最近的排前面。"""
+def _forward_ocs(path: str, payload: Optional[dict] = None) -> Optional[dict]:
+    """非 OCS 主实例把投屏/进度指令转发到公网 OCS；OCS 自己绝不转发（防递归）。"""
+    if _server_name() == "ocs":
+        return None
+    url = _TV_PUBLIC_BASE + path
+    data = None
+    method = "GET"
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        method = "POST"
+    req = urllib_request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
     try:
-        with open(_TV_STATE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f) or {}
-    except Exception:
-        return []
-    hosts = data.get("hosts")
-    out = []
-    if isinstance(hosts, list):
-        out = [str(h) for h in hosts if h]
-    legacy = data.get("host")
-    if legacy and legacy not in out:
-        # 旧格式（只有一个地址）也能读
-        out.insert(0, legacy)
-    return out
-
-
-def _save_tv(host: str) -> None:
-    """记住这台电视的地址并提到最前面；下次先探它，免得再问电视一遍。
-
-    存成列表是因为可能同时有多台（投影仪 + 手机测试端）。只留一台的话，
-    测试用的手机一启动就会把投影仪顶掉，投影仪就"消失"了。
-    """
-    if not host:
-        return
-    hosts = _load_saved_tvs()
-    if hosts and hosts[0] == host:
-        return
-    hosts = [host] + [h for h in hosts if h != host]
-    try:
-        os.makedirs(os.path.dirname(_TV_STATE_PATH) or ".", exist_ok=True)
-        with open(_TV_STATE_PATH, "w", encoding="utf-8") as f:
-            json.dump({"hosts": hosts[:8], "at": datetime.now().isoformat(timespec="seconds")}, f)
+        with urllib_request.urlopen(req, timeout=8.0) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
     except Exception as exc:
-        log_line("[cast] 保存电视地址失败：%s" % exc)
+        log_line("[cast] 转发 OCS %s 失败：%s" % (path, exc))
+        return None
 
 
 def _tv_candidates() -> list:
-    """候选电视地址，去重后按优先级排。"""
-    out = []
-    for host in _TV_HOSTS_ENV:
-        out.append(host)
-    out.extend(_load_saved_tvs())
-    with _TV_REGISTRY_LOCK:
-        for ip, rec in list(_TV_REGISTRY.items()):
-            if time.time() - rec.get("at", 0) > _TV_TTL:
-                continue
-            out.append("%s:%s" % (ip, rec.get("port") or _TV_PORT_DEFAULT))
-    seen, unique = set(), []
-    for h in out:
-        if h and h not in seen:
-            seen.add(h)
-            unique.append(h)
-    return unique
+    """唯一来源：OCS 公网注册表（缓存 60 秒）。查不到就返回 []，等下一轮。"""
+    public = _fetch_public_tv_registry()
+    return _dedupe_hosts(["%s:%d" % (t["ip"], int(t["port"])) for t in public])
 
 
 def _probe_one(ip: str, port: int) -> Optional[dict]:
@@ -4838,18 +5835,57 @@ def _discover_tv(force: bool = False) -> Optional[dict]:
         if not force and now - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL:
             return _TV_PROBE_CACHE["tv"]
         found = None
-        for host in _tv_candidates():
-            pair = _split_host(host)
-            if not pair:
-                continue
-            found = _probe_one(*pair)
-            if found:
-                _save_tv("%s:%d" % (found["ip"], found["port"]))
-                break
+        pairs = [p for p in (_split_host(h) for h in _tv_candidates()) if p]
+        if pairs:
+            # 并行探测：候选里可能有不可达网段（比如 192.168.8.x），串行会把接口拖到十几秒，
+            # 页面以为服务挂了。并行后整体耗时≈单次超时。
+            try:
+                with ThreadPoolExecutor(max_workers=min(16, len(pairs))) as pool:
+                    for res in pool.map(lambda p: _probe_one(*p), pairs):
+                        if res:
+                            found = res
+                            break
+            except Exception as exc:
+                log_line("[cast] 探测电视失败：%s" % exc)
         _TV_PROBE_CACHE["at"] = time.time()
         _TV_PROBE_CACHE["tv"] = found
+        if found:
+            _TV_LAST_OK["at"] = _TV_PROBE_CACHE["at"]
+            _TV_LAST_OK["tv"] = dict(found)
         return found
 
+
+_TV_PROBE_BG = {"running": False}
+
+
+def _kick_tv_probe() -> None:
+    """后台探测电视，不阻塞请求：本机 0.x/8.x 两个网段扫一遍要 ~10 秒，
+    前端等不起，所以 /api/cast/status 只读缓存，冷启动时把探测丢到后台线程。"""
+    if _TV_PROBE_BG["running"]:
+        return
+    if time.time() - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL:
+        return
+    _TV_PROBE_BG["running"] = True
+
+    def _run():
+        try:
+            _discover_tv(force=True)
+        except Exception as exc:
+            log_line("[cast] 后台探测失败：%s" % exc)
+        finally:
+            _TV_PROBE_BG["running"] = False
+
+    threading.Thread(target=_run, name="tv-probe", daemon=True).start()
+
+
+def _cached_tv() -> Optional[dict]:
+    """æŽ¢æµ‹ç¼“å­˜è¿‡æœŸæ—¶ï¼Œæœ€è¿‘ 20 ç§’å†…æˆåŠŸè¿‡çš„ç»“æžœä»ç„¶ç®—åœ¨çº¿ï¼ˆåŽå°æ­£åœ¨é‡æŽ¢ï¼‰ã€‚"""
+    if time.time() - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL:
+        return _TV_PROBE_CACHE["tv"]
+    last = _TV_LAST_OK
+    if last["tv"] and time.time() - last["at"] < 20.0:
+        return last["tv"]
+    return None
 
 def _push_ctl(tv: dict, pos: float, paused: bool, rate: float) -> bool:
     """把「进度 / 播放暂停 / 倍速」同步给电视。投屏进行中每 0.5 秒一次；失败就算了，下一拍再来。"""
@@ -4861,6 +5897,80 @@ def _push_ctl(tv: dict, pos: float, paused: bool, rate: float) -> bool:
             return 200 <= resp.status < 300
     except Exception:
         return False
+
+
+def _push_open_wireless_display(tv: dict) -> dict:
+    """让电视打开自带的「无线显示」（Miracast 接收端）界面。
+
+    只是把电视那一端的入口点开：Miracast 走 Wi-Fi Direct，不经过 IP，
+    手机还得在同一房间用系统「无线显示 / 投屏」自己去连，服务器代替不了。
+    返回电视的原始 JSON；电视是老版本（没有这个端点）时如实标出来。"""
+    url = "http://%s:%d/open-wireless-display" % (tv["ip"], int(tv["port"]))
+    status = 0
+    raw = ""
+    try:
+        with urllib_request.urlopen(url, timeout=6.0) as resp:
+            status = resp.status
+            raw = resp.read().decode("utf-8", "replace")
+    except Exception as exc:
+        status = int(getattr(exc, "code", 0) or 0)
+        try:
+            raw = exc.read().decode("utf-8", "replace")
+        except Exception as read_exc:
+            # 读不到错误响应体（连接断开/超时）：按不可达处理，原因写进 detail
+            raw = ""
+            if not status:
+                return {"ok": False, "error": "tv unreachable", "detail": str(read_exc) or str(exc)}
+        if not status:
+            return {"ok": False, "error": "tv unreachable", "detail": str(exc)}
+    try:
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        data = {"ok": False, "error": "bad json from tv", "raw": raw[:200]}
+    if not isinstance(data, dict):
+        data = {"ok": False, "error": "bad json from tv"}
+    if status == 404:
+        data["ok"] = False
+        data["error"] = "tv app has no /open-wireless-display (ocs-tv < 1.10)"
+    data["tv_status"] = status
+    return data
+
+
+def _push_stop(tv: dict) -> bool:
+    """停止电视上的投屏播放；电视没接住就算了。"""
+    url = "http://%s:%d/stop" % (tv["ip"], int(tv["port"]))
+    req = urllib_request.Request(url, data=b"", method="POST")
+    try:
+        with urllib_request.urlopen(req, timeout=3) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def _same_lan(ip: str, base: str) -> bool:
+    """ip 与 base 的 host 是否同一 /24（家用网段足够；不做扫描）。"""
+    host = urllib_parse.urlparse(base).hostname or ""
+    try:
+        a = ipaddress.ip_address(ip)
+        b = ipaddress.ip_address(host)
+        if a.version != b.version:
+            return False
+        return a in ipaddress.ip_network("%s/24" % host, strict=False)
+    except ValueError:
+        return False
+
+
+def _tv_play_base(tv: dict) -> str:
+    """电视拉流用的 base：同网段强制 LAN，跨网段才回退公网。
+
+    公网入口对「起点>0」的 Range 按偏移线性等待，moov 在尾部的 MP4 会被拖到
+    几十秒才出第一帧；电视和 OCS 在同一内网时没有理由绕公网。
+    """
+    lan = _read_lan_base()
+    ip = str((tv or {}).get("ip") or "")
+    if lan and ip and _same_lan(ip, lan):
+        return lan
+    return url_head
 
 
 def _push_play(tv: dict, name: str, seq: int, base: str) -> bool:
@@ -4888,8 +5998,59 @@ async def cast_current():
     global _CAST_LAST_SEEN
     with _CAST_LOCK:
         _CAST_LAST_SEEN = time.time()
-        return JSONResponse(dict(_CAST_STATE))
+        snap = dict(_CAST_STATE)
+        snap["file"] = snap.get("file") or ""
+        # 电视自己轮询时也告诉它拉流 base（同网段 LAN），老 App 会忽略这个字段
+        snap["base"] = _tv_play_base(_cached_tv() or {})
+        return JSONResponse(snap)
 
+
+@app.get("/api/cast/wait")
+async def cast_wait(timeout: float = 25.0):
+    """电视端长轮询：挂住连接，直到有投屏指令/进度更新或超时。
+    返回 {"type":"cast"|"ctl"|"idle", ...}；idle 表示超时，电视立刻再挂一次即可。"""
+    global _CAST_LAST_SEEN
+    q = asyncio.Queue()
+    _CAST_WAITERS.add(q)
+    with _CAST_LOCK:
+        _CAST_LAST_SEEN = time.time()
+        snap = dict(_CAST_STATE)
+    snap["base"] = _tv_play_base(_cached_tv() or {})
+    try:
+        if snap.get("file"):
+            return JSONResponse(dict({"type": "cast"}, **snap))
+        ev = await asyncio.wait_for(q.get(), timeout=max(1.0, min(timeout, 60.0)))
+        return JSONResponse(ev)
+    except asyncio.TimeoutError:
+        return JSONResponse({"type": "idle"})
+    finally:
+        _CAST_WAITERS.discard(q)
+
+@app.post("/api/trash")
+async def api_trash(request: Request, name: str = ""):
+    """软删除：把文件移到 <UPLOAD_DIR>/deleted/，不真删（电视端长按 OK 用）。"""
+    if not name:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        name = (body.get("name") or "").strip() if isinstance(body, dict) else ""
+    name = unquote(name).strip().lstrip("/")
+    if not name or ".." in name.split("/"):
+        return JSONResponse({"ok": False, "error": "bad name"}, status_code=400)
+    src = os.path.join(UPLOAD_DIR, name)
+    if not os.path.exists(src):
+        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+    trash = os.path.join(UPLOAD_DIR, "deleted")
+    os.makedirs(trash, exist_ok=True)
+    base = os.path.basename(name)
+    dst = os.path.join(trash, base)
+    if os.path.exists(dst):
+        stem, ext = os.path.splitext(base)
+        dst = os.path.join(trash, "%s-%d%s" % (stem, int(time.time()), ext))
+    shutil.move(src, dst)
+    log_line("[trash] %s -> deleted/%s" % (name, os.path.basename(dst)))
+    return {"ok": True, "to": "deleted/" + os.path.basename(dst)}
 
 @app.get("/api/cast/status")
 async def cast_status():
@@ -4901,21 +6062,62 @@ async def cast_status():
         seen = _CAST_LAST_SEEN
         seq = _CAST_STATE["seq"]
         acked = _CAST_ACK
-    tv = await asyncio.to_thread(_discover_tv)
+    # 非阻塞：只读缓存，过期就丢后台探测（见 _kick_tv_probe），避免页面卡十几秒
+    tv = _cached_tv()
+    _kick_tv_probe()
     polled = bool(seen) and (time.time() - seen) < 10
-    return JSONResponse({"tv_online": polled or bool(tv), "seq": seq, "acked": acked,
+    online = bool(_TV_WS) or polled or bool(tv)
+    if not online and _server_name() != "ocs":
+        remote = await asyncio.to_thread(_forward_ocs, "/api/cast/status", None)
+        if isinstance(remote, dict) and remote.get("tv_online"):
+            remote["forwarded_to_ocs"] = True
+            return JSONResponse(remote)
+    return JSONResponse({"tv_online": online, "seq": seq, "acked": acked,
                          "age": round(time.time() - seen, 1) if seen else None,
                          "tv_ip": tv["ip"] if tv else None,
                          "tv_ver": tv["ver"] if tv else None,
                          "push": bool(tv)})
 
 
+def _prune_tv_registry(now=None) -> bool:
+    """清掉超过 TTL 的记录；返回是否有变化，供调用方决定要不要同步落盘。"""
+    now = now or time.time()
+    changed = False
+    with _TV_REGISTRY_LOCK:
+        for key, rec in list(_TV_REGISTRY.items()):
+            seen_at = rec.get("last_seen") or rec.get("at") or 0
+            if now - seen_at > _TV_TTL:
+                _TV_REGISTRY.pop(key, None)
+                changed = True
+    return changed
+
+
+def _tv_registry_snapshot() -> list:
+    _ensure_tv_registry_loaded()
+    now = time.time()
+    if _prune_tv_registry(now):
+        _tv_registry_persist()
+    out = []
+    with _TV_REGISTRY_LOCK:
+        for key, rec in list(_TV_REGISTRY.items()):
+            seen_at = rec.get("last_seen") or rec.get("at") or 0
+            age = max(0.0, now - seen_at)
+            out.append({
+                "ip": rec.get("ip") or key.split(":")[0],
+                "port": int(rec.get("port") or _TV_PORT_DEFAULT),
+                "name": rec.get("name") or "",
+                "ver": rec.get("ver") or "",
+                "last_seen": datetime.fromtimestamp(seen_at).isoformat(timespec="seconds"),
+                "last_seen_ts": round(seen_at, 3),
+                "age_sec": int(age),
+            })
+    out.sort(key=lambda r: r["age_sec"])
+    return out
+
+
 @app.post("/api/tv/announce")
 async def tv_announce(request: Request):
-    """电视端（可选的）报到：{"ip": "...", "port": 18099, "name": "..."}。
-
-    新版本只在启动时报一次，用来让服务器记住地址；之后服务器自己探测，
-    不需要电视定时汇报。老版本（<=1.5）仍然每 10 秒上报，这里照收。"""
+    """电视 App 向 OCS 公网固定地址报到：{"ip","port","name","ver"}，5 分钟一次。"""
     try:
         body = await request.json()
     except Exception:
@@ -4923,25 +6125,98 @@ async def tv_announce(request: Request):
     if not isinstance(body, dict):
         body = {}
     ip = str(body.get("ip") or "").strip()
-    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+    if not _valid_tv_ip(ip):
         return JSONResponse({"ok": False, "error": "bad ip"}, status_code=400)
     try:
         port = int(body.get("port") or _TV_PORT_DEFAULT)
     except (TypeError, ValueError):
         port = _TV_PORT_DEFAULT
+    if not (1 <= port <= 65535):
+        port = _TV_PORT_DEFAULT
     name = str(body.get("name") or "")[:64]
+    ver = str(body.get("ver") or "")[:32]
+    now = time.time()
+    key = "%s:%d" % (ip, port)
+    _ensure_tv_registry_loaded()
     with _TV_REGISTRY_LOCK:
-        _TV_REGISTRY[ip] = {"port": port, "name": name, "at": time.time()}
-    _save_tv("%s:%d" % (ip, port))
-    return JSONResponse({"ok": True, "base": url_head})
+        _TV_REGISTRY[key] = {"ip": ip, "port": port, "name": name, "ver": ver, "last_seen": now}
+        for k, rec in list(_TV_REGISTRY.items()):
+            if now - (rec.get("last_seen") or rec.get("at") or 0) > _TV_TTL:
+                _TV_REGISTRY.pop(k, None)
+    # 先落盘再响应：电视下一次心跳在 5 分钟后，重启窗口里只能靠这份文件
+    _tv_registry_persist()
+    # 公网实例自己收到报到：立刻让本机 registry 缓存失效，presence 不必等 60 秒
+    with _TV_PUBLIC_LOCK:
+        _TV_PUBLIC_CACHE["at"] = 0.0
+    log_line("[cast] 电视报到 %s（%s / %s）" % (key, name or "?", ver or "?"))
+    return JSONResponse({"ok": True,
+                         "registered": {"ip": ip, "port": port, "name": name, "ver": ver},
+                         "registry": _TV_REGISTRY_URL, "ttl_sec": int(_TV_TTL)})
+
+
+@app.post("/api/servers/announce")
+async def server_announce(request: Request):
+    """服务端上报自己的内网/公网地址：{name, lan_base, public_base, version, at}。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    name = str(body.get("name") or "").strip()[:64]
+    if not name:
+        return JSONResponse({"ok": False, "error": "bad name"}, status_code=400)
+    lan_base = str(body.get("lan_base") or "").strip()[:200]
+    public_base = str(body.get("public_base") or "").strip()[:200]
+    version = str(body.get("version") or "")[:32]
+    at = str(body.get("at") or "")[:64]
+    now = time.time()
+    with _SERVER_REGISTRY_LOCK:
+        _SERVER_REGISTRY[name] = {"name": name, "lan_base": lan_base, "public_base": public_base,
+                                  "version": version, "at": at, "last_seen": now}
+        for k, rec in list(_SERVER_REGISTRY.items()):
+            if now - (rec.get("last_seen") or 0) > _SERVER_TTL:
+                _SERVER_REGISTRY.pop(k, None)
+    with _SERVER_CACHE_LOCK:
+        _SERVER_CACHE["at"] = 0.0
+    log_line("[servers] 报到 %s lan=%s public=%s" % (name, lan_base or "-", public_base or "-"))
+    return JSONResponse({"ok": True,
+                         "registered": {"name": name, "lan_base": lan_base,
+                                        "public_base": public_base, "version": version},
+                         "ttl_sec": int(_SERVER_TTL)})
+
+
+@app.get("/api/servers")
+async def servers_list():
+    """公网服务端注册表：所有实例从这里读自己/别人的内网地址（客户端缓存 60 秒）。"""
+    servers = _server_registry_snapshot()
+    return JSONResponse({"ok": True, "servers": servers, "count": len(servers),
+                         "ttl_sec": int(_SERVER_TTL), "server": url_head})
+
+
+@app.get("/api/tv/registry")
+async def tv_registry():
+    """公网电视注册表：所有 OCS 服务端拉这个接口拿电视 IP（客户端缓存 60 秒）。"""
+    tvs = _tv_registry_snapshot()
+    return JSONResponse({"ok": True, "tvs": tvs, "count": len(tvs),
+                         "ttl_sec": int(_TV_TTL), "server": url_head})
 
 
 @app.get("/api/tv/presence")
 async def tv_presence():
-    """电视的探测结果 + 候选地址（调试用）。"""
-    tv = await asyncio.to_thread(_discover_tv)
-    return JSONResponse({"tv": tv, "candidates": _tv_candidates(),
-                         "saved": _load_saved_tvs(), "server": url_head})
+    """电视的探测结果 + 公网/本地注册表 + 候选地址（调试用）。"""
+    # 非阻塞：只读缓存，过期就丢后台探测（见 _kick_tv_probe），避免页面卡十几秒
+    tv = _cached_tv()
+    _kick_tv_probe()
+    candidates = await asyncio.to_thread(_tv_candidates)
+    public = await asyncio.to_thread(_fetch_public_tv_registry)
+    if not tv and public:
+        rec = public[0]
+        tv = {"ip": rec.get("ip"), "port": rec.get("port") or _TV_PORT_DEFAULT,
+              "name": rec.get("name") or "", "ver": rec.get("ver") or "",
+              "source": "public_registry"}
+    return JSONResponse({"tv": tv, "candidates": candidates, "registry": _tv_registry_snapshot(), "public_registry": public,
+                         "registry_url": _TV_REGISTRY_URL, "server": url_head})
 
 
 @app.post("/api/cast/ack")
@@ -4982,14 +6257,24 @@ async def cast_play(request: Request):
         _CAST_STATE["at"] = time.time()
         state = dict(_CAST_STATE)
         state["acked"] = _CAST_ACK
+    _cast_broadcast({"type": "cast", "seq": state["seq"], "file": state["file"] or ""})
     # 探到电视就直接推过去（不用等它轮询，也不要求它连的是本机）；探不到就走原来的轮询通道。
     tv = await asyncio.to_thread(_discover_tv, True)
     pushed = False
     if tv and name:
-        pushed = await asyncio.to_thread(_push_play, tv, name, state["seq"], url_head)
+        pushed = await asyncio.to_thread(_push_play, tv, name, state["seq"], _tv_play_base(tv))
+    elif tv and not name:
+        # 停止投屏也要主动推 /stop；只靠电视轮询的话，电视没连 WS 时会一直播
+        pushed = await asyncio.to_thread(_push_stop, tv)
     state["pushed"] = pushed
     state["tv_ip"] = tv["ip"] if tv else None
     log_line("[cast] " + ("停止" if not name else name) + (" → 推送 %s" % tv["ip"] if pushed else ""))
+    if not pushed and _server_name() != "ocs":
+        remote = await asyncio.to_thread(_forward_ocs, "/api/cast", {"file": name})
+        if isinstance(remote, dict) and remote.get("seq") is not None:
+            remote["forwarded_to_ocs"] = True
+            log_line("[cast] 已转发 OCS：%s" % (name or "停止"))
+            return JSONResponse(remote)
     return JSONResponse(state)
 
 
@@ -5014,11 +6299,216 @@ async def cast_ctl(request: Request):
     except (TypeError, ValueError):
         rate = 0.0
     paused = bool(body.get("paused"))
-    tv = await asyncio.to_thread(_discover_tv)
+    # 轮询通道也要拿到进度：电视在跨网段（0.x 推不进 8.x）时只能靠 /api/cast/current，
+
+    # 所以把手机上报的 pos/paused/rate 一并记进 _CAST_STATE，随 cast/current 下发。
+
+    with _CAST_LOCK:
+
+        _CAST_STATE["pos"] = pos
+
+        _CAST_STATE["paused"] = paused
+
+        _CAST_STATE["rate"] = rate
+    _cast_broadcast({"type": "ctl", "pos": pos, "paused": paused, "rate": rate})
+    # 非阻塞：只读缓存，过期就丢后台探测（见 _kick_tv_probe），避免页面卡十几秒
+    tv = _cached_tv()
+    _kick_tv_probe()
+    if not tv and _server_name() != "ocs":
+        remote = await asyncio.to_thread(_forward_ocs, "/api/cast/ctl",
+                                         {"pos": pos, "paused": paused, "rate": rate})
+        if isinstance(remote, dict):
+            remote["forwarded_to_ocs"] = True
+            return JSONResponse(remote)
     if not tv:
         return JSONResponse({"ok": False, "error": "no tv"}, status_code=503)
     ok = await asyncio.to_thread(_push_ctl, tv, pos, paused, rate)
     return JSONResponse({"ok": ok, "tv_ip": tv["ip"]})
+
+
+# ===========================================================================
+# DLNA / UPnP 投屏接收端（手机「投屏」→ OCS → 电视）
+# ---------------------------------------------------------------------------
+# 实现在 tools/dlna/receiver.py（手机发现设备、发 SOAP，接收端再回调本进程的
+# /api/cast，由电视上的 ocs-tv 播放）。两种跑法共用同一份状态：
+#   1) 进程内：环境变量 DLNA_RECEIVER=1 时随 lifespan 起线程（容器要 --network host
+#      或把 9197 映射出去，组播才出得去）；
+#   2) 独立进程：宿主机跑 tools/dlna/receiver.py --report，通过 /api/dlna/report
+#      把状态回填到这里（docker bridge 收不到组播，这是实际可用的跑法）。
+# /api/cast 的契约不变，这里只读它。
+_DLNA_LOCK = threading.Lock()
+_DLNA_RENDERER = None            # 进程内接收端对象（DLNA_RECEIVER=1 且启动成功）
+_DLNA_EXTERNAL: Dict[str, dict] = {}   # 独立进程上报的状态
+_DLNA_EXTERNAL_AT = 0.0          # 上一次上报的时间戳
+_DLNA_EXTERNAL_TTL = 45.0        # 超过这么久没上报就当接收端没在跑
+DLNA_RECEIVER_ENABLED = os.environ.get("DLNA_RECEIVER", "").strip().lower() in ("1", "true", "yes", "on")
+DLNA_NAME = os.environ.get("DLNA_NAME", "OCS 投屏")
+DLNA_DIR = os.environ.get("DLNA_DIR") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tools", "dlna")
+
+
+def _env_int(name: str, default: int) -> int:
+    """读整数环境变量：写错了用默认值并记一笔，不因为配置手误把整个服务带崩。"""
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        log_line("[dlna] 环境变量 %s=%r 不是整数，改用默认值 %d" % (name, raw, default))
+        return default
+
+
+DLNA_PORT = _env_int("DLNA_PORT", 9197)
+
+
+def _load_dlna_module():
+    """按文件路径加载 tools/dlna/receiver.py，避免往 sys.path 里塞项目目录。"""
+    import importlib.util
+    path = os.path.join(DLNA_DIR, "receiver.py")
+    if not os.path.exists(path):
+        raise RuntimeError("找不到 DLNA 接收端实现: %s" % path)
+    spec = importlib.util.spec_from_file_location("ocs_dlna_receiver", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("无法加载 DLNA 接收端: %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _start_dlna_receiver():
+    """进程内启动接收端（幂等）。失败让调用方决定是否只记日志。"""
+    global _DLNA_RENDERER
+    with _DLNA_LOCK:
+        if _DLNA_RENDERER is not None:
+            return _DLNA_RENDERER
+    module = _load_dlna_module()
+    ifaces = [ip.strip() for ip in os.environ.get("DLNA_IFACES", "").split(",") if ip.strip()]
+    extra_hosts = [h.strip() for h in os.environ.get("DLNA_OCS_HOSTS", "").split(",") if h.strip()]
+    renderer = module.Renderer(
+        ocs_base=os.environ.get("DLNA_OCS_BASE", "http://127.0.0.1:%d" % PORT),
+        name=DLNA_NAME,
+        http_port=DLNA_PORT,
+        http_host=os.environ.get("DLNA_BIND", "0.0.0.0"),
+        ifaces=ifaces,
+        ssdp_port=_env_int("DLNA_SSDP_PORT", 1900),
+        log_path=os.environ.get("DLNA_LOG"),
+        extra_hosts=extra_hosts,
+    )
+    renderer.start()
+    with _DLNA_LOCK:
+        _DLNA_RENDERER = renderer
+    return renderer
+
+
+def _stop_dlna_receiver():
+    global _DLNA_RENDERER
+    with _DLNA_LOCK:
+        renderer, _DLNA_RENDERER = _DLNA_RENDERER, None
+    if renderer is not None:
+        try:
+            renderer.stop()
+        except Exception as exc:
+            log_line("[dlna] 停止接收端失败：%s" % exc)
+
+
+def _dlna_status_payload() -> dict:
+    """GET /api/dlna/status 的内容：进程内优先，其次看独立进程的心跳。"""
+    with _DLNA_LOCK:
+        renderer = _DLNA_RENDERER
+        external = dict(_DLNA_EXTERNAL)
+        external_at = _DLNA_EXTERNAL_AT
+    empty = {"running": False, "mode": "off", "name": DLNA_NAME, "port": DLNA_PORT,
+             "last_uri": None, "last_cast_at": None, "last_cast_ts": None,
+             "transport_state": None, "current_file": None, "ifaces": [],
+             "age": None, "enabled": DLNA_RECEIVER_ENABLED}
+    if renderer is not None and renderer.alive:
+        snap = renderer.snapshot()
+        return {"running": True, "mode": "inproc", "name": snap.get("name"),
+                "port": snap.get("port"), "last_uri": snap.get("last_uri"),
+                "last_cast_at": snap.get("last_cast_at"), "last_cast_ts": snap.get("last_cast_ts"),
+                "transport_state": snap.get("transport_state"),
+                "current_file": snap.get("current_file"), "ifaces": snap.get("ifaces"),
+                "ssdp_ok": snap.get("ssdp_ok"), "ocs": snap.get("ocs"),
+                "age": 0.0, "enabled": True}
+    if external and (time.time() - external_at) <= _DLNA_EXTERNAL_TTL:
+        payload = dict(empty)
+        payload.update(external)
+        payload.update({"running": True, "mode": "external",
+                        "age": round(time.time() - external_at, 1), "enabled": True})
+        return payload
+    return empty
+
+
+@app.get("/api/dlna/status")
+async def dlna_status():
+    """DLNA 接收端状态：网页/手机看「设备在不在、上一次收到什么 URI、什么时候投的」。
+
+    running 为 true 有两种来源：进程内接收端（DLNA_RECEIVER=1），或宿主机上独立跑的
+    receiver.py 每 10 秒往 /api/dlna/report 打的心跳（45 秒没心跳算掉线）。"""
+    return JSONResponse(_dlna_status_payload())
+
+
+@app.post("/api/dlna/report")
+async def dlna_report(request: Request):
+    """独立进程的 DLNA 接收端上报状态（心跳 + 每次投屏后立刻上报一次）。
+
+    body 里只取白名单字段，避免把任意 JSON 塞进状态接口。"""
+    global _DLNA_EXTERNAL, _DLNA_EXTERNAL_AT
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    report = {}
+    for key in ("name", "last_uri", "last_cast_at", "transport_state", "current_file",
+                "ocs", "started_at"):
+        value = body.get(key)
+        report[key] = str(value)[:512] if value is not None else None
+    for key in ("port",):
+        try:
+            report[key] = int(body.get(key) or 0)
+        except (TypeError, ValueError):
+            report[key] = 0
+    for key in ("position", "volume"):
+        try:
+            report[key] = float(body.get(key) or 0)
+        except (TypeError, ValueError):
+            report[key] = 0.0
+    for key in ("last_cast_ts",):
+        try:
+            report[key] = float(body[key]) if body.get(key) is not None else None
+        except (TypeError, ValueError):
+            report[key] = None
+    report["muted"] = bool(body.get("muted"))
+    ifaces = body.get("ifaces")
+    report["ifaces"] = [str(ip)[:64] for ip in ifaces][:8] if isinstance(ifaces, list) else []
+    with _DLNA_LOCK:
+        _DLNA_EXTERNAL = report
+        _DLNA_EXTERNAL_AT = time.time()
+    return JSONResponse({"ok": True})
+
+
+# ============================================================================
+# 视频索引重建 / HLS 全量扫描
+# ============================================================================
+
+@app.post("/api/cast/wireless-display")
+async def cast_wireless_display():
+    """手机端「无线显示」：让电视打开自带的 Miracast 接收界面。
+
+    能做的到此为止——Miracast 走 Wi-Fi Direct（P2P），不是 IP 连接：手机和电视
+    必须在同一房间直连，跨网段不可能；AOSP 也没有 sink（接收端）API，真正的
+    连接只能由两端的系统完成。这里只是替用户按一下电视上的那个入口。"""
+    tv = await asyncio.to_thread(_discover_tv, True)
+    if not tv:
+        return JSONResponse({"ok": False, "error": "no tv"}, status_code=503)
+    result = await asyncio.to_thread(_push_open_wireless_display, tv)
+    result["tv_ip"] = tv["ip"]
+    result["tv_ver"] = tv.get("ver")
+    log_line("[cast] 无线显示 → %s：%s" % (tv["ip"], "已打开" if result.get("ok") else result.get("error")))
+    return JSONResponse(result)
 
 
 @app.post("/api/videos-index/rebuild")
@@ -5926,14 +7416,23 @@ async def download_file(filename: str, request: Request):
         encoded_filename = quote(filename)
         file_size = os.path.getsize(file_path)
         range_header = request.headers.get("range")
-        base_headers = {
-            "Accept-Ranges": "bytes",
-            "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}",
-        }
+        # 图床用途：图片/视频这类要能在别的站点直接 <img src> 引用的，必须
+        # 1) 给对 Content-Type（不是 octet-stream）
+        # 2) 不要 Content-Disposition: attachment（那会让浏览器只下载、不显示）
+        ext = os.path.splitext(filename)[1].lower()
+        inline_ok = ext in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".avif",
+                            ".mp4", ".webm", ".mov", ".mp3", ".m4a", ".wav", ".ogg", ".pdf"}
+        base_headers = {"Accept-Ranges": "bytes"}
+        if not inline_ok:
+            base_headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{encoded_filename}"
         # .apk 必须给安卓的 MIME：否则电视/手机浏览器只当一个未知二进制下载，
         # 下载完点开也不会进安装器（表现为"下载了但装不了"）。
-        media_type = ("application/vnd.android.package-archive"
-                      if filename.lower().endswith(".apk") else "application/octet-stream")
+        if filename.lower().endswith(".apk"):
+            media_type = "application/vnd.android.package-archive"
+        elif inline_ok:
+            media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        else:
+            media_type = "application/octet-stream"
         if range_header:
             try:
                 unit, rng = range_header.strip().split("=")
