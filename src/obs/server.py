@@ -5136,56 +5136,104 @@ async def tv_ws(ws: WebSocket):
         _TV_WS.discard(ws)
         log_line("[cast] 电视 WebSocket 断开：%s" % ip)
 
-# 电视地址：服务器「按需探测」而不是让电视定时上报。
-# 电视上只开一个固定端口（18099），服务器要知道在线与否就 GET /ping 一次；待机零流量。
-# 地址来源优先级：环境变量 OCS_TV_HOSTS > 上次上报/探测成功的地址（落盘）> 旧版 App 的心跳。
+# 电视地址（唯一来源：OCS 公网注册表）。
+# TV App 启动时 + 每 5 分钟向 OCS 公网 /api/tv/announce 报到；所有服务端只从
+# OCS 公网 /api/tv/registry 拉地址（缓存 60 秒）。不扫局域网、不落盘、不读固定 IP，
+# 查询失败就等下一轮。
 _TV_PORT_DEFAULT = 18099
-_TV_HOSTS_ENV = [h.strip() for h in os.environ.get("OCS_TV_HOSTS", "").split(",") if h.strip()]
-_TV_REGISTRY: Dict[str, dict] = {}      # 旧版 App（<=1.5）每 10 秒上报，仍然兼容
+_TV_PUBLIC_BASE = os.environ.get("OCS_TV_PUBLIC_BASE", "https://ocs.dimond.top").rstrip("/")
+_TV_REGISTRY_URL = _TV_PUBLIC_BASE + "/api/tv/registry"
+_TV_ANNOUNCE_URL = _TV_PUBLIC_BASE + "/api/tv/announce"
+_TV_REGISTRY: Dict[str, dict] = {}      # 报到落库（公网实例是注册表数据源）
 _TV_REGISTRY_LOCK = threading.Lock()
-_TV_TTL = 45.0
+_TV_TTL = 900.0                         # 15 分钟：电视 5 分钟一次心跳，掉线后仍可查
+_TV_PUBLIC_CACHE_TTL = 60.0             # 公网注册表缓存 60 秒，避免每次投屏都请求
+_TV_PUBLIC_CACHE = {"at": 0.0, "tvs": [], "error": None}
+_TV_PUBLIC_LOCK = threading.Lock()
+_TV_PUBLIC_LAST = {"key": None}
 _TV_PROBE_TTL = 3.0                     # 探测结果缓存：网页 5 秒一问，实际最多 3 秒探一次
 _TV_PROBE_TIMEOUT = 0.6
 _TV_PROBE_CACHE = {"at": 0.0, "tv": None}
 _TV_PROBE_LOCK = threading.Lock()
-_TV_STATE_PATH = os.path.join(LOG_DIR or ".", "tv_address.json")
-# 电视 IP 会变（DHCP）。已知地址都探不通时，扫一遍网段找 18099 端口，
-# 找到就自动更新地址，免得每次换 IP 都要人工报到。
-_TV_SCAN_CIDR = os.environ.get("OCS_TV_SCAN", "192.168.0.0/24,192.168.8.0/24")
-_TV_SCAN_INTERVAL = 120.0
-_TV_SCAN_STATE = {"at": 0.0}
 
 
-def _scan_lan_for_tv() -> Optional[dict]:
-    """并发扫网段找电视。最多两分钟一次，扫不到就返回 None。"""
+def _valid_tv_ip(ip: str) -> bool:
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip or ""):
+        return False
+    try:
+        return all(0 <= int(part) <= 255 for part in ip.split("."))
+    except Exception:
+        return False
+
+
+def _tv_registry_snapshot() -> list:
+    """注册表快照：按最近报到排序，过期的顺手清掉。"""
     now = time.time()
-    if now - _TV_SCAN_STATE["at"] < _TV_SCAN_INTERVAL:
-        return None
-    _TV_SCAN_STATE["at"] = now
-    try:
-        import ipaddress
-        specs = [s.strip() for s in str(_TV_SCAN_CIDR).replace(";", ",").split(",") if s.strip()]
-        hosts = []
-        seen = set()
-        for spec in specs:
-            for ip in ipaddress.ip_network(spec, strict=False).hosts():
-                text = str(ip)
-                if text not in seen:
-                    seen.add(text)
-                    hosts.append(text)
-    except Exception as exc:
-        log_line("[cast] 扫描网段配置无效 %s：%s" % (_TV_SCAN_CIDR, exc))
-        return None
-    log_line("[cast] 已知地址都不通，开始扫描 %s 找电视…" % _TV_SCAN_CIDR)
-    try:
-        with ThreadPoolExecutor(max_workers=96) as pool:
-            for res in pool.map(lambda ip: _probe_one(ip, _TV_PORT_DEFAULT), hosts):
-                if res:
-                    log_line("[cast] 扫描命中 %s（%s）" % (res["ip"], res.get("ver") or "?"))
-                    return res
-    except Exception as exc:
-        log_line("[cast] 扫描失败：%s" % exc)
-    return None
+    out = []
+    with _TV_REGISTRY_LOCK:
+        for key, rec in list(_TV_REGISTRY.items()):
+            last_seen = rec.get("last_seen") or rec.get("at") or 0
+            if now - last_seen > _TV_TTL:
+                _TV_REGISTRY.pop(key, None)
+                continue
+            out.append({"ip": rec.get("ip"), "port": rec.get("port") or _TV_PORT_DEFAULT,
+                        "name": rec.get("name") or "", "ver": rec.get("ver") or "",
+                        "last_seen": last_seen, "age_sec": round(now - last_seen, 1)})
+    out.sort(key=lambda r: r.get("last_seen") or 0, reverse=True)
+    return out
+
+
+def _is_public_registry_self() -> bool:
+    """本机就是公网注册表宿主时（ocs.dimond.top），不必再 HTTP 回环问自己。"""
+    return _TV_PUBLIC_BASE.rstrip("/") == str(url_head).rstrip("/")
+
+
+def _fetch_public_tv_registry(force: bool = False) -> list:
+    """从 OCS 公网注册表拉电视列表，缓存 60 秒；失败也缓存空列表，绝不转去扫网段。"""
+    if _is_public_registry_self():
+        return _tv_registry_snapshot()
+    now = time.time()
+    with _TV_PUBLIC_LOCK:
+        if not force and now - _TV_PUBLIC_CACHE["at"] < _TV_PUBLIC_CACHE_TTL:
+            return [dict(t) for t in _TV_PUBLIC_CACHE["tvs"]]
+        tvs, error = [], None
+        try:
+            req = urllib_request.Request(_TV_REGISTRY_URL, headers={
+                "Accept": "application/json", "User-Agent": "ocs-tv-registry/1.0"})
+            with urllib_request.urlopen(req, timeout=4.0) as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                raise ValueError("bad registry payload")
+            for rec in (data.get("tvs") or []):
+                if not isinstance(rec, dict):
+                    continue
+                ip = str(rec.get("ip") or "").strip()
+                if not _valid_tv_ip(ip):
+                    continue
+                try:
+                    port = int(rec.get("port") or _TV_PORT_DEFAULT)
+                except (TypeError, ValueError):
+                    port = _TV_PORT_DEFAULT
+                tvs.append({"ip": ip, "port": port,
+                            "name": str(rec.get("name") or "")[:64],
+                            "ver": str(rec.get("ver") or "")[:32],
+                            "last_seen": rec.get("last_seen"),
+                            "age_sec": rec.get("age_sec")})
+        except Exception as exc:
+            error = str(exc)
+        _TV_PUBLIC_CACHE.update({"at": time.time(), "tvs": tvs, "error": error})
+        key = ("err:" + error) if error else "ok:" + ",".join(
+            "%s:%s" % (t["ip"], t["port"]) for t in tvs)
+        if key != _TV_PUBLIC_LAST["key"]:
+            _TV_PUBLIC_LAST["key"] = key
+            if error:
+                log_line("[cast] 公网电视注册表查询失败（%s）：%s；等下一轮，不扫网段" % (_TV_REGISTRY_URL, error))
+            elif tvs:
+                log_line("[cast] 公网电视注册表：%s" % ", ".join(
+                    "%s:%s" % (t["ip"], t["port"]) for t in tvs))
+            else:
+                log_line("[cast] 公网电视注册表为空（电视 App 尚未报到）")
+        return [dict(t) for t in tvs]
 
 
 def _split_host(host: str):
@@ -5202,55 +5250,11 @@ def _split_host(host: str):
     return host, _TV_PORT_DEFAULT
 
 
-def _load_saved_tvs() -> list:
-    """记住过的电视地址（可能有几台：投影仪、手机上装的测试端）。最近的排前面。"""
-    try:
-        with open(_TV_STATE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f) or {}
-    except Exception:
-        return []
-    hosts = data.get("hosts")
-    out = []
-    if isinstance(hosts, list):
-        out = [str(h) for h in hosts if h]
-    legacy = data.get("host")
-    if legacy and legacy not in out:
-        # 旧格式（只有一个地址）也能读
-        out.insert(0, legacy)
-    return out
-
-
-def _save_tv(host: str) -> None:
-    """记住这台电视的地址并提到最前面；下次先探它，免得再问电视一遍。
-
-    存成列表是因为可能同时有多台（投影仪 + 手机测试端）。只留一台的话，
-    测试用的手机一启动就会把投影仪顶掉，投影仪就"消失"了。
-    """
-    if not host:
-        return
-    hosts = _load_saved_tvs()
-    if hosts and hosts[0] == host:
-        return
-    hosts = [host] + [h for h in hosts if h != host]
-    try:
-        os.makedirs(os.path.dirname(_TV_STATE_PATH) or ".", exist_ok=True)
-        with open(_TV_STATE_PATH, "w", encoding="utf-8") as f:
-            json.dump({"hosts": hosts[:8], "at": datetime.now().isoformat(timespec="seconds")}, f)
-    except Exception as exc:
-        log_line("[cast] 保存电视地址失败：%s" % exc)
-
-
 def _tv_candidates() -> list:
-    """候选电视地址，去重后按优先级排。"""
+    """候选电视地址，去重后按优先级排：公网注册表（唯一外部来源）。"""
     out = []
-    for host in _TV_HOSTS_ENV:
-        out.append(host)
-    out.extend(_load_saved_tvs())
-    with _TV_REGISTRY_LOCK:
-        for ip, rec in list(_TV_REGISTRY.items()):
-            if time.time() - rec.get("at", 0) > _TV_TTL:
-                continue
-            out.append("%s:%s" % (ip, rec.get("port") or _TV_PORT_DEFAULT))
+    for rec in _fetch_public_tv_registry():
+        out.append("%s:%s" % (rec.get("ip"), rec.get("port") or _TV_PORT_DEFAULT))
     seen, unique = set(), []
     for h in out:
         if h and h not in seen:
@@ -5293,13 +5297,6 @@ def _discover_tv(force: bool = False) -> Optional[dict]:
                             break
             except Exception as exc:
                 log_line("[cast] 探测电视失败：%s" % exc)
-        if found:
-            _save_tv("%s:%d" % (found["ip"], found["port"]))
-        if not found:
-            # 已知地址全不通：大概率是电视换了 IP，扫网段兜底
-            found = _scan_lan_for_tv()
-            if found:
-                _save_tv("%s:%d" % (found["ip"], found["port"]))
         _TV_PROBE_CACHE["at"] = time.time()
         _TV_PROBE_CACHE["tv"] = found
         return found
@@ -5473,10 +5470,9 @@ async def cast_status():
 
 @app.post("/api/tv/announce")
 async def tv_announce(request: Request):
-    """电视端（可选的）报到：{"ip": "...", "port": 18099, "name": "..."}。
+    """电视端报到：{"ip": "...", "port": 18099, "name": "...", "ver": "..."}。
 
-    新版本只在启动时报一次，用来让服务器记住地址；之后服务器自己探测，
-    不需要电视定时汇报。老版本（<=1.5）仍然每 10 秒上报，这里照收。"""
+    TV App 启动时 + 每 5 分钟报一次；公网实例把它落进注册表，其它实例只读不写。"""
     try:
         body = await request.json()
     except Exception:
@@ -5484,27 +5480,122 @@ async def tv_announce(request: Request):
     if not isinstance(body, dict):
         body = {}
     ip = str(body.get("ip") or "").strip()
-    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+    if not _valid_tv_ip(ip):
         return JSONResponse({"ok": False, "error": "bad ip"}, status_code=400)
     try:
         port = int(body.get("port") or _TV_PORT_DEFAULT)
     except (TypeError, ValueError):
         port = _TV_PORT_DEFAULT
+    if not (1 <= port <= 65535):
+        port = _TV_PORT_DEFAULT
     name = str(body.get("name") or "")[:64]
+    ver = str(body.get("ver") or "")[:32]
+    now = time.time()
+    key = "%s:%d" % (ip, port)
     with _TV_REGISTRY_LOCK:
-        _TV_REGISTRY[ip] = {"port": port, "name": name, "at": time.time()}
-    _save_tv("%s:%d" % (ip, port))
-    return JSONResponse({"ok": True, "base": url_head})
+        _TV_REGISTRY[key] = {"ip": ip, "port": port, "name": name, "ver": ver, "last_seen": now}
+        for k, rec in list(_TV_REGISTRY.items()):
+            if now - (rec.get("last_seen") or rec.get("at") or 0) > _TV_TTL:
+                _TV_REGISTRY.pop(k, None)
+    log_line("[cast] 电视报到 %s（%s / %s）" % (key, name or "?", ver or "?"))
+    return JSONResponse({"ok": True,
+                         "registered": {"ip": ip, "port": port, "name": name, "ver": ver},
+                         "registry": _TV_REGISTRY_URL, "ttl_sec": int(_TV_TTL)})
+
+
+@app.get("/api/tv/registry")
+async def tv_registry():
+    """公网电视注册表：所有 OCS 服务端拉这个接口拿电视 IP（客户端缓存 60 秒）。"""
+    tvs = _tv_registry_snapshot()
+    return JSONResponse({"ok": True, "tvs": tvs, "count": len(tvs),
+                         "ttl_sec": int(_TV_TTL), "server": url_head})
+
+
+# ============================================================================
+# 服务端地址注册表（唯一来源：OCS 公网 /api/servers）
+# 每个实例启动时 + 每 5 分钟上报 {name, lan_base, public_base, version, at}；
+# 读取别人的内网地址也只走公网，缓存 60 秒；失败就等下一轮，不扫网段、不读固定 IP。
+# ============================================================================
+_SERVER_REGISTRY_URL = _TV_PUBLIC_BASE + "/api/servers"
+_SERVER_ANNOUNCE_URL = _TV_PUBLIC_BASE + "/api/servers/announce"
+_SERVER_TTL = 900.0
+_SERVER_REGISTRY: Dict[str, dict] = {}
+_SERVER_REGISTRY_LOCK = threading.Lock()
+
+
+def _server_registry_snapshot() -> list:
+    now = time.time()
+    out = []
+    with _SERVER_REGISTRY_LOCK:
+        for key, rec in list(_SERVER_REGISTRY.items()):
+            last_seen = rec.get("last_seen") or 0
+            if now - last_seen > _SERVER_TTL:
+                _SERVER_REGISTRY.pop(key, None)
+                continue
+            out.append({"name": rec.get("name") or key,
+                        "lan_base": rec.get("lan_base") or "",
+                        "public_base": rec.get("public_base") or "",
+                        "version": rec.get("version") or "",
+                        "at": rec.get("at") or "",
+                        "last_seen": last_seen,
+                        "age_sec": round(now - last_seen, 1)})
+    out.sort(key=lambda r: r.get("name") or "")
+    return out
+
+
+@app.post("/api/servers/announce")
+async def server_announce(request: Request):
+    """服务端上报自己的内网/公网地址：{name, lan_base, public_base, version, at}。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    name = str(body.get("name") or "").strip()[:64]
+    if not name:
+        return JSONResponse({"ok": False, "error": "bad name"}, status_code=400)
+    lan_base = str(body.get("lan_base") or "").strip()[:200]
+    public_base = str(body.get("public_base") or "").strip()[:200]
+    version = str(body.get("version") or "")[:32]
+    at = str(body.get("at") or "")[:64]
+    now = time.time()
+    with _SERVER_REGISTRY_LOCK:
+        _SERVER_REGISTRY[name] = {"name": name, "lan_base": lan_base, "public_base": public_base,
+                                  "version": version, "at": at, "last_seen": now}
+        for k, rec in list(_SERVER_REGISTRY.items()):
+            if now - (rec.get("last_seen") or 0) > _SERVER_TTL:
+                _SERVER_REGISTRY.pop(k, None)
+    log_line("[servers] 报到 %s lan=%s public=%s" % (name, lan_base or "-", public_base or "-"))
+    return JSONResponse({"ok": True,
+                         "registered": {"name": name, "lan_base": lan_base,
+                                        "public_base": public_base, "version": version},
+                         "ttl_sec": int(_SERVER_TTL)})
+
+
+@app.get("/api/servers")
+async def servers_list():
+    """公网服务端注册表：所有实例从这里读自己/别人的内网地址（客户端缓存 60 秒）。"""
+    servers = _server_registry_snapshot()
+    return JSONResponse({"ok": True, "servers": servers, "count": len(servers),
+                         "ttl_sec": int(_SERVER_TTL), "server": url_head})
 
 
 @app.get("/api/tv/presence")
 async def tv_presence():
-    """电视的探测结果 + 候选地址（调试用）。"""
+    """电视的探测结果 + 公网注册表 + 候选地址（调试用）。"""
     # 非阻塞：只读缓存，过期就丢后台探测（见 _kick_tv_probe），避免页面卡十几秒
     tv = _TV_PROBE_CACHE["tv"] if time.time() - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL else None
     _kick_tv_probe()
+    public = _fetch_public_tv_registry()
+    if not tv and public:
+        rec = public[0]
+        tv = {"ip": rec.get("ip"), "port": rec.get("port") or _TV_PORT_DEFAULT,
+              "name": rec.get("name") or "", "ver": rec.get("ver") or "",
+              "source": "public_registry"}
     return JSONResponse({"tv": tv, "candidates": _tv_candidates(),
-                         "saved": _load_saved_tvs(), "server": url_head})
+                         "registry": _tv_registry_snapshot(), "public_registry": public,
+                         "registry_url": _TV_REGISTRY_URL, "server": url_head})
 
 
 @app.post("/api/cast/ack")
