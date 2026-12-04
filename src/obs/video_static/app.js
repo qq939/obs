@@ -68,6 +68,20 @@
     let currentAbort = null;
     let longPressTimer = null;
     let longPressMoved = false;
+    // 投屏会话：打开后一直有效，翻到下一个视频会自动把新视频推给电视（castFollow）。
+    // castFile 记录电视上正在播的那个，避免同一集重复推。
+    let castOn = false;
+    let castFile = '';
+    let castBusy = false;
+    let castFollowTimer = 0;
+    let castHint = '';
+    let castHintUntil = 0;
+    let castSyncTimer = 0;
+    let tvOnline = false;
+    let tvAddr = '';
+    // 投屏开关的创建依赖 AirPlay 按钮存在，所以真正的函数放在那个 if 块里；
+    // 这里留一个外层引用，切视频时（applyIndex）才够得着。
+    let castFollowHook = null;
     const positions = new Map();  // 内存缓存，刷新丢失
     const POS_KEY = 'obs-play-pos-v1';  // localStorage key
 
@@ -116,10 +130,21 @@
     // entry.t 一旦写下去就跟这个 entry 绑定，不能被 positions 覆盖。
     // 原因：同一视频可能在 5 格中以多个 entry 出现，每个 entry 各自有独立的播放历史；
     // 共享 positions 会让所有 entry 退化成同一个 t。
+    // 公网入口对「起点>0」的 Range 要按偏移线性等待（/obs 的 faststart 副本只能保证
+    // 从 0 起播）。随播默认给随机时间点，会让公网页每次切视频都先黑屏几十秒，
+    // 所以公网 origin 下随机时间点退化为 0；局域网 origin 仍然保留随机起播。
+    const _PUBLIC_ORIGIN = (() => {
+        try {
+            const uh = window.__OCS_CFG__ && window.__OCS_CFG__.urlHead;
+            return !!(uh && location.origin === new URL(uh).origin);
+        } catch (e) { return false; }
+    })();
+
     function _timeFor(v) {
         if (!v) return 0;
         // 关闭随播 → 每个视频都从 00:00:00 开始；只有随机模式才给随机时间点
         if (!random) return 0;
+        if (_PUBLIC_ORIGIN) return 0;
         const dur = (Number.isFinite(v.duration) && v.duration > 0) ? v.duration : 60;
         return Math.max(0, Math.random() * Math.max(1, dur - 0.5));
     }
@@ -273,6 +298,29 @@
     video.setAttribute('webkit-playsinline', '');
     video.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;';
     videoContainer.appendChild(video);
+    // 主播放器禁止被 AirPlay 接管：一旦设备的音频路由是电视，Safari 会把「下一个视频」
+    // 也自动移交出去 → 手机黑屏、进度条失效。只允许隐藏的 tvVideo 移交。
+    video.setAttribute('x-webkit-airplay', 'deny');
+    try { video.disableRemotePlayback = true; } catch (e) {}
+
+    // ---------------------------------------------------------------- 双播放器（AirPlay）
+    // 手机端继续用上面的 video 播放；tvVideo 是隐藏的第二路，专门负责把流交给电视。
+    // 电视由 Apple TV 自己解码，所以手机画面不受影响，两边靠时间戳同步。
+    const tvVideo = document.createElement('video');
+    tvVideo.muted = true;                 // 电视出声，手机不再重复出声
+    tvVideo.setAttribute('playsinline', '');
+    tvVideo.setAttribute('x-webkit-airplay', 'allow');
+    tvVideo.style.cssText = 'position:fixed;left:-9999px;top:0;width:320px;height:180px;';
+    document.body.appendChild(tvVideo);
+    function tvWireless() { return !!tvVideo.webkitCurrentPlaybackTargetIsWireless; }
+
+    // iOS 上 webkitExitFullscreen 不一定可靠，且 statechange 事件可能不触发，
+    // 所以这里用「多种方式 + 轮询」确保移交后能退回页面，否则整页会被黑屏全屏挡住。
+    function exitTvFullscreen() {
+        try { if (tvVideo.webkitDisplayingFullscreen && tvVideo.webkitExitFullscreen) tvVideo.webkitExitFullscreen(); } catch (e) {}
+        try { if (document.webkitFullscreenElement && document.webkitExitFullscreen) document.webkitExitFullscreen(); } catch (e) {}
+        try { if (document.webkitFullscreenElement && document.webkitCancelFullScreen) document.webkitCancelFullScreen(); } catch (e) {}
+    }
 
     // ---------------------------------------------------------------- HLS
     const _probe = document.createElement('video');
@@ -280,6 +328,8 @@
     const HAS_HLSJS = !!(window.Hls && window.Hls.isSupported && window.Hls.isSupported());
     const NATIVE_HLS = _canNativeHls && /^((?!chrome|android|crios|fxios|edg).)*safari/i.test(navigator.userAgent);
     function hlsCapable(v) { return !!(v && v.hls && v.hlsReady) && (NATIVE_HLS || HAS_HLSJS); }
+    // 浏览器能直接播的容器；其余一律走 HLS 转码
+    const BROWSER_OK_EXT = new Set(['mp4', 'm4v', 'webm']);
     let hlsInstance = null;
 
     const EMPTY_HTML =
@@ -636,6 +686,8 @@
         // 5 格重新平移 + 单端补新随机 → 必须重渲染 strip，不能只调 updatePlaylistStripActive
         // （后者只更新 active 状态和时间/进度，不重建 DOM）
         renderPlaylistStrip();
+        // 投屏开着的话，电视跟着换到新视频
+        if (castFollowHook) castFollowHook();
     }
 
     // 把 playlistWindow（5 格 (uuid, t)）渲染到设置页上方的播放列表条
@@ -865,14 +917,60 @@
             sDirect.type = ext === 'webm' ? 'video/webm' : ext === 'mov' ? 'video/quicktime' : ext === 'mkv' ? 'video/x-matroska' : ext === 'm4v' ? 'video/x-m4v' : ext === 'ogv' ? 'video/ogg' : 'video/mp4';
             video.appendChild(sDirect);
             video.src = v.url;
+            // 浏览器放不了的容器（mkv / avi / ts …）：让服务器转一份 HLS，转好再切过去。
+            // 不这么做的话，用户只会看到「格式不支持」。
+            if (!BROWSER_OK_EXT.has(ext) && !v._hlsTried) {
+                v._hlsTried = true;
+                videoLabel.textContent = escapeHtml(v.name) + '  ·  转码中，稍等…';
+                fetch('/api/hls/build', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: v.name }),
+                }).then(r => r.json()).then(d => {
+                    if (d && d.ready) {
+                        v.hlsReady = true;
+                        v.hls = '/hls/' + encodeURIComponent(v.name) + '/index.m3u8';
+                        loadVideoForIndex(activeIndex);   // 转好了重新加载这一集（这次走 HLS）
+                    }
+                }).catch(() => {});
+            }
         }
 
         videoLabel.textContent = escapeHtml(v.name) + '  ·  ' + fmtSize(v.size);
+
+        // 字幕：服务器找同名 srt/ass 或从 mkv 里抽内嵌文本轨，转成 WebVTT 后挂到 video 上
+        (function attachSubs() {
+            if (video._subsFor === v.name) return;      // 同一集只挂一次
+            video._subsFor = v.name;
+            fetch('/api/subs?name=' + encodeURIComponent(v.name), { cache: 'no-store' })
+                .then(r => r.json())
+                .then(d => {
+                    if (!d || !d.ok || !d.tracks || !d.tracks.length) return;
+                    const t = d.tracks[0];
+                    const track = document.createElement('track');
+                    track.kind = 'subtitles';
+                    track.label = t.label || '字幕';
+                    track.srclang = t.lang || 'und';
+                    track.src = t.url;
+                    track.default = true;
+                    video.appendChild(track);
+                })
+                .catch(() => {});
+        })();
         video.preload = 'metadata';
         // 切源后保持用户选择的 playbackSpeed（不继承上一源的 5x 长按残留）
         fastSpeed = false;
         video.playbackRate = playbackSpeed;
         applyPagePlayback();
+        // 切源时把 AirPlay 状态收拾干净：暂停电视那一路、清掉高亮、
+        // 主播放器解除静音（上一次移交留下的），避免切完视频就黑屏/没声音。
+        const tvSrc = (v.hls && v.hlsReady) ? v.hls : v.url;
+        if (tvVideo.getAttribute('src') !== tvSrc) {
+            try { tvVideo.pause(); } catch (e) {}
+            tvVideo.src = tvSrc;
+        }
+        if (airplayBtn) airplayBtn.classList.remove('active');
+        video.muted = false;
     }
 
     function attachHls(v) {
@@ -929,13 +1027,19 @@
     // 保证 5 格队列里每一格的 t 永远反映"该视频当时被播放到的时刻"
     setInterval(() => {
         if (videos.length === 0) return;
-        if (video.duration && isFinite(video.duration) && video.duration > 0) {
-            const pct = video.currentTime / video.duration;
+        // 时长兜底：视频还没 loadedmetadata（duration=NaN）时用列表里的 duration，
+        // 否则进度条会整条冻住、拖不动。
+        const _mv = videos[activeIndex];
+        const _dur = (video.duration && isFinite(video.duration) && video.duration > 0)
+            ? video.duration
+            : ((_mv && _mv.duration) || 0);
+        if (_dur > 0) {
+            const pct = video.currentTime / _dur;
             const pctStr = Math.round(pct * 100) + '%';
             infoProgress.textContent = pctStr;
             seekFill.style.width = pctStr;
             seekThumb.style.left = pctStr;
-            seekLabel.textContent = fmtClock(video.currentTime) + ' / ' + fmtClock(video.duration);
+            seekLabel.textContent = fmtClock(video.currentTime) + ' / ' + fmtClock(_dur);
             // 实时保存当前播放进度到 playlistWindow 当前格 (uuid, t)（5 格队列，索引 2 = 当前）
             if (playlistWindow.length === WINDOW_SIZE && playlistWindow[2]) {
                 const t = video.currentTime;
@@ -980,10 +1084,22 @@
         }
     }
 
+    // 名称顺序：按「数字感知 + 中文拼音」比较，VisionQuest.S01E10 会排在 E09 之后而不是 E01 之后
+    function sortByName(list) {
+        try {
+            const coll = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+            list.sort((a, b) => coll.compare(a.name || '', b.name || ''));
+        } catch (err) {
+            list.sort((a, b) => (a.name || '').localeCompare(b.name || '', undefined, { numeric: true }));
+        }
+    }
+
     // ---------------------------------------------------------------- load
     async function loadFeed() {
         const data = await jsonFetch('/videos');
         let list = data.videos || [];
+        // 先按名字排好（/videos 的顺序是目录顺序，不可靠），随机模式再在这基础上打乱
+        sortByName(list);
         if (random) shuffle(list);
         videos = list;
         activeIndex = 0;
@@ -1397,6 +1513,306 @@
         if (playing && !isNaN(video.duration)) ensurePlaying();
     });
 
+    // ---------------------------------------------------------------- AirPlay 控制
+    // 只做两件事：① 把移交开起来；② 手机为主控，把进度/播放状态同步到电视那一路。
+    const airplayBtn = document.getElementById('btnAirplay');
+
+    // 移交后的「静默期」：刚接上 AirPlay 的前 10 秒一律不 seek、不改速率。
+    // 接收端这时候正在建缓冲，任何一次 currentTime 赋值都会让画面钉死在那一帧。
+    let handoffGraceUntil = 0;
+    function tvSeek(t, force) {
+        if (!tvWireless() || !isFinite(t)) return;
+        // force=true 给「用户手动拖进度条」用：这是明确意图，必须立刻同步，
+        // 不受静默期/缓冲状态限制；自动纠正才走下面那两道闸。
+        if (!force) {
+            if (Date.now() < handoffGraceUntil) return;
+            if (tvVideo.readyState < 1) return;
+        }
+        try { tvVideo.currentTime = t; } catch (e) {}
+    }
+    // 第一页（信息页）是 -3x 倒放：负速率 AirPlay 播不了，且倒放的 currentTime 一直在倒退，
+    // 硬同步会表现为「电视原地循环几帧」甚至直接断联。倒放期间只让电视自己正常播，不同步。
+    function tvSyncable() {
+        return tvWireless() && currentPage !== 0 && video.playbackRate > 0;
+    }
+    function tvFollow() {
+        if (!tvSyncable()) return;
+        if (video.paused) { tvVideo.pause(); return; }
+        tvVideo.playbackRate = video.playbackRate;
+        // 只在偏得离谱（>5 秒）时才 seek：频繁 seek 是 AirPlay 卡顿的主因
+        if (Math.abs(tvVideo.currentTime - video.currentTime) > 5) tvSeek(video.currentTime);
+        tvVideo.play().catch(() => {});
+    }
+    video.addEventListener('play', tvFollow);
+    video.addEventListener('pause', () => { if (tvWireless()) tvVideo.pause(); });
+    video.addEventListener('seeked', () => { if (tvWireless()) tvSeek(video.currentTime, true); });
+    video.addEventListener('ratechange', () => {
+        if (!tvWireless()) return;
+        // 只在正速率时下发；倒放/冻结（0 或负数）一律不碰电视那一路
+        if (video.playbackRate > 0) {
+            tvVideo.playbackRate = video.playbackRate;
+            tvFollow();
+        }
+    });
+    // 全屏兜底：有些 iOS 版本不派发 webkitplaybacktargetstatechange，
+    // 靠轮询保证「一旦移交成功就把全屏收掉」，否则用户只能看到黑屏全屏。
+    // 1 秒一次就够：太快（原来 500ms）在某些 iOS 上会让画面反复闪。
+    setInterval(() => {
+        if (tvWireless() && tvVideo.webkitDisplayingFullscreen) exitTvFullscreen();
+    }, 1000);
+
+    // 漂移纠正：手机是主控，每 5 秒比一次。
+    // 阈值从 0.5 秒放宽到 3 秒、频率从 2 秒降到 5 秒——每次 seek 在 AirPlay 上
+    // 都是一次重缓冲，之前就是它把投送搞成「一顿一顿」的。
+    setInterval(() => {
+        if (tvSyncable() && Math.abs(tvVideo.currentTime - video.currentTime) > 3) {
+            tvSeek(video.currentTime);
+        }
+    }, 5000);
+
+    if (airplayBtn) {
+        const castTvBtn = document.getElementById('btnCastTv');
+
+        // 行只在有按钮可见时显示（既没电视也没 AirPlay 就整行藏掉）
+        function syncCastRow() {
+            const airplayOn = airplayBtn.style.display !== 'none';
+            const tvOn = castTvBtn ? castTvBtn.style.display !== 'none' : false;
+            const row = document.getElementById('castRow');
+            if (row) row.style.display = (airplayOn || tvOn) ? '' : 'none';
+        }
+
+        // 「投屏到电视」按钮始终显示：电视不在线时变暗，点一下给出原因，
+        // 否则用户会以为功能消失。走 OCS 自己的 /api/cast 通道，不依赖 Cast/AirPlay，也没有子网限制。
+        function currentCastFile() {
+            _syncActiveIndexFromWindow();
+            const cur = playlistWindow && playlistWindow[2] && playlistWindow[2].uuid;
+            if (cur) return cur;
+            const v = videos[activeIndex];
+            return v ? v.name : '';
+        }
+
+        function hintCast(text, ms) {
+            castHint = text;
+            castHintUntil = Date.now() + ms;
+            paintCastBtn();
+            setTimeout(() => {
+                if (Date.now() >= castHintUntil) {
+                    castHint = '';
+                    paintCastBtn();
+                }
+            }, ms + 30);
+        }
+
+        function paintCastBtn() {
+            castTvBtn.style.display = '';
+            // 投屏中是持续状态：一直高亮，和 AirPlay 那种一次性按钮区分开
+            castTvBtn.classList.toggle('active', castOn);
+            castTvBtn.style.opacity = (tvOnline || castOn) ? '' : '0.4';
+            if (castBusy) castTvBtn.textContent = '投屏中…';
+            else if (castHint && Date.now() < castHintUntil) castTvBtn.textContent = castHint;
+            else castTvBtn.textContent = castOn ? '已投屏' : '投屏到电视';
+            castTvBtn.title = tvOnline
+                ? ('投到 ' + (tvAddr || '电视') + (castOn ? '（切换视频会跟着投）' : ''))
+                : '找不到电视：没开机、不在同一网络，或者没装 ocs-tv';
+        }
+
+        async function refreshCastStatus() {
+            if (!castTvBtn) return;
+            try {
+                const r = await fetch('/api/cast/status', { cache: 'no-store' });
+                const d = await r.json();
+                tvOnline = !!d.tv_online;
+                tvAddr = d.tv_ip || '';
+            } catch (err) {
+                tvOnline = false;
+                tvAddr = '';
+            }
+            paintCastBtn();
+            syncCastRow();
+        }
+
+        /**
+         * 发一次投屏指令；waitAck=true 时再等电视回执（播放器拿到第一帧才 ack）。
+         * 回执是「真的播起来了」的唯一凭据，所以首次投屏必须等；切换视频时也等，但界面不锁。
+         */
+        async function sendCast(file, waitAck) {
+            let want = 0;
+            try {
+                const r = await fetch('/api/cast', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ file }),
+                });
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                want = Number((await r.json()).seq) || 0;
+            } catch (err) {
+                return false;
+            }
+            if (!waitAck || !want) return true;
+            // 大文件（几十 MB）电视要先缓冲才吐第一帧，8 秒不够，给 20 秒
+            const deadline = Date.now() + 20000;
+            while (Date.now() < deadline) {
+                await new Promise((res) => setTimeout(res, 700));
+                try {
+                    const s = await (await fetch('/api/cast/status', { cache: 'no-store' })).json();
+                    if (Number(s.acked) >= want) return true;
+                } catch (err) {}
+            }
+            return false;
+        }
+
+        // 换视频后把新视频推过去。连翻几页只推最后停下的那个。
+        castFollowHook = function () {
+            if (!castOn || castBusy) return;
+            const now = currentCastFile();
+            if (!now || now === castFile) return;
+            clearTimeout(castFollowTimer);
+            castFollowTimer = setTimeout(async () => {
+                if (!castOn) return;
+                const target = currentCastFile();
+                if (!target || target === castFile) return;
+                castBusy = true;
+                paintCastBtn();
+                const ok = await sendCast(target, true);
+                castBusy = false;
+                if (!castOn) { paintCastBtn(); return; }
+                if (ok) {
+                    castFile = target;
+                } else {
+                    // 电视没接住（关掉了 / 格式不支持）：退出投屏状态，别让它一直显示「已投屏」
+                    castOn = false;
+                    castFile = '';
+                    hintCast('电视没响应', 4000);
+                }
+                paintCastBtn();
+            }, 500);
+        }
+
+        // ---- 投屏同步：手机当遥控器，进度/暂停/倍速每 0.5 秒对齐一次 ----
+        // 网页是 https、电视是 http，浏览器直连会被混合内容拦掉，所以走本服务器的 /api/cast/ctl 中转。
+        function castSyncTick() {
+            if (!castOn) {
+                castSyncStop();
+                return;
+            }
+            const v = video;
+            if (!v) return;
+            // 倒放（第一页 -3x）电视放不了，这一拍不推倍速，只跟着暂停/进度
+            const rate = v.playbackRate > 0.1 ? v.playbackRate : 0;
+            fetch('/api/cast/ctl', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ pos: v.currentTime || 0, paused: !!v.paused, rate }),
+                cache: 'no-store',
+            }).catch(() => {});
+        }
+
+        function castSyncStart() {
+            if (castSyncTimer) return;
+            castSyncTimer = setInterval(castSyncTick, 500);
+            castSyncTick();
+        }
+
+        function castSyncStop() {
+            if (castSyncTimer) {
+                clearInterval(castSyncTimer);
+                castSyncTimer = 0;
+            }
+        }
+
+        if (castTvBtn) {
+            castTvBtn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                if (castBusy) return;
+                if (castOn) {
+                    // 再点一下 = 停止投屏（电视退出播放器），会话结束
+                    castOn = false;
+                    castFile = '';
+                    clearTimeout(castFollowTimer);
+                    castSyncStop();
+                    paintCastBtn();
+                    await sendCast('', false);
+                    return;
+                }
+                if (!tvOnline) {
+                    hintCast('电视不在线', 3000);
+                    refreshCastStatus();
+                    return;
+                }
+                const want = currentCastFile();
+                if (!want) return;
+                castBusy = true;
+                paintCastBtn();
+                const ok = await sendCast(want, true);
+                castBusy = false;
+                if (ok) {
+                    castOn = true;
+                    castFile = want;
+                    castSyncStart();
+                } else {
+                    hintCast('电视没响应', 4000);
+                }
+                paintCastBtn();
+            });
+        }
+        refreshCastStatus();
+        setInterval(refreshCastStatus, 5000);
+
+        if (!NATIVE_HLS) {
+            // 非 Safari 没有 AirPlay：只藏 AirPlay 按钮，整行由 syncCastRow 决定
+            airplayBtn.style.display = 'none';
+            syncCastRow();
+        } else {
+            const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+                (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+            airplayBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                // 老版本 Safari 仍然认这个 picker；新版本它是空操作，靠下面的原生控制条兜底。
+                if (typeof tvVideo.webkitShowPlaybackTargetPicker === 'function') {
+                    try { tvVideo.webkitShowPlaybackTargetPicker(); } catch (err) {}
+                }
+                // 必须在同一个用户手势里同步调用，setTimeout 会丢掉手势导致进不了全屏。
+                if (IS_IOS && !tvWireless()) {
+                    tvVideo.controls = true;
+                    // 先把 tv 那路播起来：否则进全屏后会是一块黑屏，用户以为坏了
+                    try { tvVideo.currentTime = video.currentTime; } catch (err) {}
+                    tvVideo.play().catch(() => {});
+                    try { tvVideo.webkitEnterFullscreen && tvVideo.webkitEnterFullscreen(); } catch (err) {}
+                }
+            });
+            tvVideo.addEventListener('webkitplaybacktargetstatechange', () => {
+                const on = tvWireless();
+                airplayBtn.classList.toggle('active', on);
+                if (on) {
+                    video.muted = true;          // 避免电视和手机双声道
+                    // 移交瞬间：设 10 秒静默期，并且这一次定位要在「开始静默期之前」做掉。
+                    // 顺序很重要——先对齐再静默，否则刚接上就被自己的 seek 钉住画面。
+                    try { tvVideo.currentTime = video.currentTime; } catch (e) {}
+                    handoffGraceUntil = Date.now() + 10000;
+                    // 速率放在静默期之后单独下发：接上的一瞬间同时改速率，部分接收端会直接停帧
+                    const targetRate = video.playbackRate;
+                    setTimeout(() => {
+                        if (!tvWireless()) return;
+                        try { tvVideo.playbackRate = targetRate; } catch (e) {}
+                        tvVideo.play().catch(() => {});
+                    }, 12000);
+                    tvVideo.play().catch(() => {});
+                    // 移交成功就收起原生全屏，回到页面（手机看主画面）
+                    exitTvFullscreen();
+                    setTimeout(exitTvFullscreen, 300);
+                    setTimeout(exitTvFullscreen, 1200);
+                } else {
+                    video.muted = false;
+                }
+            });
+            tvVideo.addEventListener('webkitendfullscreen', () => {
+                tvVideo.controls = false;
+                if (!tvWireless()) tvVideo.pause();   // 没移交成功就别让第二路继续跑
+            });
+        }
+    }
+
     // Seek bar drag (touch + mouse)
     let seekDragging = false;
 
@@ -1404,8 +1820,13 @@
         if (videos.length === 0 || !seekTrack) return;
         const rect = seekTrack.getBoundingClientRect();
         const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-        if (video.duration && isFinite(video.duration)) {
-            video.currentTime = ratio * video.duration;
+        const _mv = videos[activeIndex];
+        const _dur = (video.duration && isFinite(video.duration) && video.duration > 0)
+            ? video.duration
+            : ((_mv && _mv.duration) || 0);
+        if (_dur > 0) {
+            video.currentTime = ratio * _dur;
+            tvSeek(ratio * _dur, true);   // 用户拖进度条：强制同步，不受静默期限制
         }
     }
 
@@ -1434,6 +1855,7 @@
         speedOptions.querySelectorAll('.speed-btn').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
         if (currentPage === 1 || currentPage === 2) { video.playbackRate = playbackSpeed; }
+        if (tvWireless()) tvVideo.playbackRate = playbackSpeed;
     });
 
     // Overlay buttons (only shown on settings page)
