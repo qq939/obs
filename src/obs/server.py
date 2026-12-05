@@ -6476,6 +6476,7 @@ _SERVER_REGISTRY_URL = _TV_PUBLIC_BASE + "/api/servers"
 _SERVER_ANNOUNCE_URL = _TV_PUBLIC_BASE + "/api/servers/announce"
 _SERVER_VERSION = os.environ.get("OCS_SERVER_VERSION") or "1.0"
 _SERVER_ANNOUNCE_INTERVAL = 300.0
+_SERVER_ANNOUNCE_POLL = 10.0
 _SERVER_TTL = 900.0
 _SERVER_REGISTRY: Dict[str, dict] = {}
 _SERVER_REGISTRY_LOCK = threading.Lock()
@@ -6509,7 +6510,7 @@ def _read_lan_base() -> str:
                     return base.rstrip("/")
         except OSError:
             pass
-    env = (os.environ.get("OCS_LOCAL_BASE") or os.environ.get("OCS_LAN_BASE") or "").strip()
+    env = (os.environ.get("OCS_LAN_BASE") or "").strip()
     if env.startswith("http://") or env.startswith("https://"):
         return env.rstrip("/")
     return ""
@@ -6580,27 +6581,57 @@ def _announce_server_once() -> bool:
 
 
 def _start_server_announcer() -> None:
-    """启动后台线程：立即上报一次，之后每 5 分钟一次；不阻塞请求。"""
+    """启动后台线程：立即上报一次，之后每 5 分钟一次；lan_base 一变立即补报。
+
+    只轮询宿主机写的 lan_base.txt，不扫网段；失败 60 秒后重试。
+    """
     if _SERVER_ANNOUNCE_STARTED["done"]:
         return
     _SERVER_ANNOUNCE_STARTED["done"] = True
 
     def _loop():
+        last_lan = None
+        last_ok_at = 0.0
+        retry_at = 0.0
         while True:
             try:
-                _announce_server_once()
+                now = time.time()
+                lan = _read_lan_base()
+                if now >= retry_at and (lan != last_lan or now - last_ok_at >= _SERVER_ANNOUNCE_INTERVAL):
+                    if _announce_server_once():
+                        last_lan = lan
+                        last_ok_at = time.time()
+                        retry_at = 0.0
+                    else:
+                        retry_at = time.time() + 60.0
             except Exception as exc:
                 log_line("[servers] 上报线程异常：%s" % exc)
-            time.sleep(_SERVER_ANNOUNCE_INTERVAL)
+                retry_at = time.time() + 60.0
+            time.sleep(_SERVER_ANNOUNCE_POLL)
 
     threading.Thread(target=_loop, name="server-registry-announce", daemon=True).start()
 
 
 @app.api_route("/api/net", methods=["GET", "HEAD"])
 async def api_net():
-    """返回本机内网地址（读宿主机每分钟更新的 lan_base.txt），供服务列表刷新。"""
+    """返回本机当前内网地址（宿主机写的 lan_base.txt），供服务列表刷新。
+
+    每次请求都重读文件，不缓存旧 IP；文件缺失时才回源公网 /api/servers。
+    不扫网段、不读固定 IP。
+    """
     name = _server_name()
     lan_base = _read_lan_base()
+    source = "local_file" if lan_base else "none"
+    rec = {}
+    if not lan_base:
+        servers = await asyncio.to_thread(_fetch_public_servers)
+        me = next((s for s in servers if s.get("name") == name), None)
+        if me is None:
+            me = next((s for s in servers if s.get("public_base") == _server_public_base()), None)
+        if me:
+            lan_base = str(me.get("lan_base") or "").strip()
+            rec = me
+            source = "public_registry"
     parsed = urllib_parse.urlparse(lan_base)
     return JSONResponse({
         "ok": bool(lan_base),
@@ -6608,9 +6639,9 @@ async def api_net():
         "lan_base": lan_base,
         "host": parsed.hostname or "",
         "port": parsed.port or (443 if parsed.scheme == "https" else 80),
-        "public_base": _server_public_base(),
-        "version": _SERVER_VERSION,
-        "source": "local_file" if lan_base else "none",
+        "public_base": rec.get("public_base") or _server_public_base(),
+        "version": rec.get("version") or _SERVER_VERSION,
+        "source": source,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     })
 
