@@ -6175,6 +6175,26 @@ def _tv_registry_persist() -> None:
                 pass
 
 
+def _remember_public_tvs(tvs: list) -> None:
+    """把公网注册表结果缓存到本机内存并落盘，重启后仍能读到同一台电视。"""
+    if not tvs:
+        return
+    now = time.time()
+    changed = False
+    with _TV_REGISTRY_LOCK:
+        for rec in tvs:
+            row = _tv_registry_row(rec, now)
+            if row is None:
+                continue
+            key = "%s:%d" % (row["ip"], row["port"])
+            old = _TV_REGISTRY.get(key)
+            if old is None or row["last_seen"] > (old.get("last_seen") or 0):
+                _TV_REGISTRY[key] = row
+                changed = True
+    if changed:
+        _tv_registry_persist()
+
+
 def _tv_registry_snapshot() -> list:
     """注册表快照：按最近报到排序，过期的顺手清掉。"""
     now = time.time()
@@ -6242,6 +6262,7 @@ def _fetch_public_tv_registry(force: bool = False) -> list:
                     "%s:%s" % (t["ip"], t["port"]) for t in tvs))
             else:
                 log_line("[cast] 公网电视注册表为空（电视 App 尚未报到）")
+        _remember_public_tvs(tvs)
         return [dict(t) for t in tvs]
 
 
@@ -6257,6 +6278,30 @@ def _split_host(host: str):
         except ValueError:
             return ip.strip(), _TV_PORT_DEFAULT
     return host, _TV_PORT_DEFAULT
+
+
+def _forward_ocs(path: str, payload: Optional[dict] = None) -> Optional[dict]:
+    """非 OCS 主实例把投屏/进度指令转发到公网 OCS；OCS 自己绝不转发（防递归）。
+
+    18118 在 bridge 网络里探不到电视、也没有电视拨号进来的 WS 时，必须把 cast
+    交给 OCS 公网实例（OCS 再 push 给电视）；19086 直推失败时同样适用。
+    """
+    if _server_name() == "ocs":
+        return None
+    url = _TV_PUBLIC_BASE + path
+    data = None
+    method = "GET"
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        method = "POST"
+    req = urllib_request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib_request.urlopen(req, timeout=8.0) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception as exc:
+        log_line("[cast] 转发 OCS %s 失败：%s" % (path, exc))
+        return None
 
 
 def _tv_candidates(include_public: bool = True) -> list:
@@ -6710,8 +6755,11 @@ async def tv_announce(request: Request):
 
 @app.get("/api/tv/registry")
 async def tv_registry():
-    """公网电视注册表：所有 OCS 服务端拉这个接口拿电视 IP（客户端缓存 60 秒）。"""
-    tvs = _tv_registry_snapshot()
+    """电视注册表：公网实例返回本地注册表；其它实例回源 OCS 公网并落盘缓存。"""
+    _ensure_tv_registry_loaded()
+    tvs = _fetch_public_tv_registry()
+    if not tvs:
+        tvs = _tv_registry_snapshot()
     return JSONResponse({"ok": True, "tvs": tvs, "count": len(tvs),
                          "ttl_sec": int(_TV_TTL), "server": url_head})
 
@@ -6754,7 +6802,10 @@ def _read_lan_base() -> str:
     candidates = [
         os.path.join(os.getcwd(), "lan_base.txt"),
         "/data/lan_base.txt",
+        # 19082：项目根 lan_base.txt（src/obs 上两级）
         os.path.join(os.path.dirname(__file__), "..", "..", "lan_base.txt"),
+        # 19086：obs_ref/src/obs 上三级才是 wrapper 根，lan_base.txt 在 wrapper 根
+        os.path.join(os.path.dirname(__file__), "..", "..", "..", "lan_base.txt"),
     ]
     for path in candidates:
         try:
@@ -6792,7 +6843,7 @@ _CAST_CURRENT_LOGGED = {"seq": None}
 
 
 def _cast_known_hosts() -> set:
-    """配置里出现过的域名/主机：显式 source_base 只额外放行这些。"""
+    """配置里出现过的域名/主机 + 家族实例注册表：显式 source_base 只额外放行这些。"""
     hosts = set()
     for key in _CAST_BASE_ENV_KEYS:
         raw = os.environ.get(key) or (url_head if key == "URL_HEAD" else "")
@@ -6802,6 +6853,23 @@ def _cast_known_hosts() -> set:
             host = ""
         if host:
             hosts.add(host)
+    # 家族实例（每台启动/每 5 分钟上报）：允许投屏源指向别的实例。
+    # 典型场景：18118（bridge）探不到电视，把 cast 转发给 OCS，源是 obs.dimond.top；
+    # OCS 只认配置里出现过的域名，必须把注册表里的 public_base/lan_base 也算进来。
+    try:
+        regs = (_server_registry_snapshot() if _is_public_registry_self()
+                else _fetch_public_servers())
+    except Exception:
+        regs = []
+    for rec in regs:
+        for key in ("public_base", "lan_base"):
+            raw = str(rec.get(key) or "")
+            try:
+                host = (urllib_parse.urlsplit(raw).hostname or "").lower().rstrip(".")
+            except Exception:
+                host = ""
+            if host:
+                hosts.add(host)
     return hosts
 
 
@@ -7064,8 +7132,13 @@ async def server_announce(request: Request):
 
 @app.get("/api/servers")
 async def servers_list():
-    """公网服务端注册表：所有实例从这里读自己/别人的内网地址（客户端缓存 60 秒）。"""
-    servers = _server_registry_snapshot()
+    """服务端地址注册表：公网实例读本地；其它实例回源 OCS 公网，失败退回本机缓存。"""
+    if _is_public_registry_self():
+        servers = _server_registry_snapshot()
+    else:
+        servers = _fetch_public_servers()
+        if not servers:
+            servers = _server_registry_snapshot()
     return JSONResponse({"ok": True, "servers": servers, "count": len(servers),
                          "ttl_sec": int(_SERVER_TTL), "server": url_head})
 
