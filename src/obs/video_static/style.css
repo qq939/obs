@@ -705,9 +705,9 @@ html, body {
 }
 
 
-/* ---------------- 最左页（page 0 / 播放信息页）顶部控件 ----------------
-   返回主页 + 视频数量 + 随播/自播：全部放在 page[data-page="0"] 的信息侧栏内、
-   “播放信息”标题之上；中间页(page 1) / 设置页(page 2) 不再出现。
+/* ---------------- 最左页（page 0 / 播放信息页）控件 ----------------
+   顶部：视频数量 + 随播/自播；页面最底部：返回主页链接（.home-footer）。
+   全部放在 page[data-page="0"] 的信息侧栏内，中间页(page 1) / 设置页(page 2) 不再出现；
    控件在侧栏内，不覆盖侧栏右侧透出的视频画面，也不拦截视频手势/进度条。
    链接文字 = 当前 origin，可换行完整显示（不省略、不写死地址）。 */
 .home-bar {
@@ -742,6 +742,24 @@ html, body {
     -webkit-tap-highlight-color: transparent;
 }
 .home-link:active { background: rgba(254,44,85,.75); }
+
+/* 返回主页：信息侧栏最底部的 footer（侧栏是整页高，footer 贴页面底边）；
+   只占侧栏宽度，不覆盖右侧视频条，也不拦视频手势。 */
+.home-footer {
+    flex: 0 0 auto;
+    margin-top: auto;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid rgba(255,255,255,.08);
+    background: rgba(0,0,0,.28);
+}
+.home-footer .home-link {
+    display: inline-block;
+    text-align: center;
+    max-width: 100%;
+}
 
 .home-count {
     flex: 0 0 auto;
@@ -816,6 +834,7 @@ html, body {
 /* 小屏：链接与数量一行，两个开关自动换到下一行；文字保持完整 */
 @media (max-width: 380px) {
     .home-bar { gap: 5px; padding-left: 8px; padding-right: 8px; }
+    .home-footer { padding-left: 8px; padding-right: 8px; }
     .home-link { font-size: 10px; padding: 4px 8px; }
     .home-count { font-size: 10px; padding: 4px 8px; }
     .home-switch { font-size: 10px; padding: 3px 7px; gap: 5px; }

@@ -15,10 +15,9 @@
                 <div class="panel-mask"></div>
                 <div class="feed" id="feed0"></div>
                 <aside class="side-panel info-panel" id="infoPanel">
-                    <!-- 最左页（page 0）顶部：返回主页（href/文字 = 当前 origin，由 app.js 动态填）
-                         + 视频数量 + 随播 / 自播。四个控件只此一份，中间页 / 设置页不再重复。 -->
+                    <!-- 最左页（page 0）顶部：视频数量 + 随播 / 自播。
+                         返回主页链接在本页最底部的 .home-footer 里；四个控件只此一份，中间页 / 设置页不再重复。 -->
                     <div class="home-bar" id="homeBar">
-                        <a class="home-link" id="homeLink" href="/" title="返回主页">/</a>
                         <span class="home-count" id="homeCount" title="视频数量" aria-label="视频数量">数量 <b id="videoCount">0</b></span>
                         <div class="home-switches" id="homeSwitches">
                             <span class="home-switch">随播<label class="switch"><input type="checkbox" id="randomSwitch" checked><i></i></label></span>
@@ -32,6 +31,11 @@
                         <div class="info-row"><span>时间</span><b id="infoTime">-</b></div>
                         <div class="info-row"><span>进度</span><b id="infoProgress">0%</b></div>
                         <div class="info-row"><span>索引</span><b id="infoIndex">-</b></div>
+                    </div>
+                    <!-- 返回主页：固定在本页最底部（随侧栏滑动，不覆盖视频区 / 不拦截视频手势）；
+                         href 与文字仍由 app.js 的 initHomeLink() 按当前 origin 动态写入。 -->
+                    <div class="home-footer" id="homeFooter">
+                        <a class="home-link" id="homeLink" href="/" title="返回主页">/</a>
                     </div>
                 </aside>
             </section>
