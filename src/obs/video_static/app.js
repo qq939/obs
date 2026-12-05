@@ -2052,11 +2052,19 @@
     }
 
     function queueFiles(files) {
+        const skipped = [];
         for (const f of files) {
-            if (!f.type.startsWith('video/')) continue;
+            const isVideo = (f.type && f.type.startsWith('video/')) ||
+                /\.(mp4|mkv|mov|webm|avi|m4v|ts|flv|wmv)$/i.test(f.name || '');
+            if (!isVideo) { skipped.push(f.name || '(未命名文件)'); continue; }
             uploadQueue.push(f);
         }
-        if (!uploadCurrent) processUploadQueue();
+        if (skipped.length) {
+            progressArea.classList.remove('hidden');
+            progressTitle.textContent = '仅支持视频文件';
+            progressText.textContent = '已忽略：' + skipped.join('、');
+        }
+        if (!uploadCurrent && uploadQueue.length > 0) processUploadQueue();
     }
 
     async function compressVideo(file, onProgress) {
@@ -2106,6 +2114,50 @@
     dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
     dropZone.addEventListener('drop', e => { e.preventDefault(); dropZone.classList.remove('dragover'); queueFiles(e.dataTransfer.files); });
     fileInput.addEventListener('change', () => { queueFiles(fileInput.files); fileInput.value = ''; });
+
+    // Ctrl+V：剪贴板含文件/图片时直接进入上传队列；纯文本不拦截，
+    // 长按播放/暂停、页面选中逻辑保持原样。文件夹粘贴不在 /video 平铺，
+    // 明确提示改用主页拖拽/「上传文件夹」，避免丢失目录结构。
+    document.addEventListener('paste', function (e) {
+        const cb = e && (e.clipboardData || window.clipboardData);
+        if (!cb) return;
+        const files = [];
+        let hasFile = false, hasDir = false;
+        if (cb.items) {
+            for (let i = 0; i < cb.items.length; i++) {
+                const it = cb.items[i];
+                if (!it || it.kind !== 'file') continue;
+                hasFile = true;
+                let ent = null;
+                try { ent = it.webkitGetAsEntry ? it.webkitGetAsEntry() : null; } catch (err) { ent = null; }
+                if (ent && ent.isDirectory) hasDir = true;
+            }
+        }
+        if (cb.files && cb.files.length) {
+            hasFile = true;
+            for (let i = 0; i < cb.files.length; i++) files.push(cb.files[i]);
+        }
+        if (!hasFile) return;   // 纯文本：交给浏览器默认行为
+        e.preventDefault();
+        e.stopPropagation();
+        uploadModal.classList.remove('hidden');
+        if (hasDir) {
+            progressArea.classList.remove('hidden');
+            progressTitle.textContent = '不支持粘贴文件夹';
+            progressText.textContent = '文件夹请拖拽到主页上传区，或用主页「上传文件夹」保留目录结构';
+            return;
+        }
+        if (files.length === 0 && cb.items) {
+            for (let i = 0; i < cb.items.length; i++) {
+                const it = cb.items[i];
+                if (it && it.kind === 'file' && typeof it.getAsFile === 'function') {
+                    const f = it.getAsFile();
+                    if (f) files.push(f);
+                }
+            }
+        }
+        queueFiles(files);
+    }, true);
 
     // 单文件上传（保留兼容性，用于压缩后上传）
     async function uploadFile(file) {
