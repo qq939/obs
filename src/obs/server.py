@@ -5753,7 +5753,8 @@ async def videos_index_status():
 # /api/cast/current，发现 seq 变了就自己拉 /obs/<file> 播放。
 # 不走 Cast / AirPlay：两端只要能访问同一台 OCS 就行（跨网段、跨公网都可以）。
 _CAST_LOCK = threading.Lock()
-_CAST_STATE = {"seq": 0, "file": None, "at": 0.0, "source_base": None}
+_CAST_EPOCH = uuid.uuid4().hex[:12]
+_CAST_STATE = {"seq": 0, "file": None, "at": 0.0, "source_base": None, "epoch": _CAST_EPOCH}
 _CAST_LAST_SEEN = 0.0
 # 电视真正开始播放后回执的 seq：网页只有看到 acked >= 自己发的 seq 才显示「已投屏」
 _CAST_ACK = 0
@@ -6268,7 +6269,7 @@ def _push_play(tv: dict, name: str, seq: int, base: str) -> bool:
 
     返回 True 只代表「电视收到了指令」，不等于「放起来了」——
     真正播起来还是靠播放器 onPrepared 时的 /api/cast/ack，网页不会误报成功。"""
-    query = urlencode({"file": name, "seq": seq, "base": base})
+    query = urlencode({"file": name, "seq": seq, "base": base, "epoch": _CAST_EPOCH})
     url = "http://%s:%d/play?%s" % (tv["ip"], int(tv["port"]), query)
     req = urllib_request.Request(url, data=b"", method="POST")
     try:
@@ -6906,7 +6907,7 @@ async def cast_play(request: Request):
         _CAST_STATE["source_base"] = source_base
         state = dict(_CAST_STATE)
         state["acked"] = _CAST_ACK
-    _cast_broadcast({"type": "cast", "seq": state["seq"], "file": state["file"], "source_base": source_base})
+    _cast_broadcast({"type": "cast", "seq": state["seq"], "file": state["file"], "source_base": source_base, "epoch": _CAST_EPOCH})
     # 探到电视就直接推过去（不用等它轮询，也不要求它连的是本机）；探不到就走原来的轮询通道。
     tv = await asyncio.to_thread(_discover_tv, True)
     pushed = False
@@ -6964,7 +6965,7 @@ async def cast_ctl(request: Request):
         _CAST_STATE["paused"] = paused
 
         _CAST_STATE["rate"] = rate
-    _cast_broadcast({"type": "ctl", "pos": pos, "paused": paused, "rate": rate})
+    _cast_broadcast({"type": "ctl", "pos": pos, "paused": paused, "rate": rate, "epoch": _CAST_EPOCH})
     # 非阻塞：本次探测有效就用它；过期后回退最近成功 probe/push 的电视，
     # 不能因为一次探测失败就 503（push 刚成功时电视明明可用）。
     fresh_tv, last_tv, _ = _tv_cache_view()
