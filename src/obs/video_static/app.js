@@ -260,7 +260,8 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
         }
         // 在 shift 之前先把 video.currentTime 写回当前中央 entry 的 t
         // （切走后旧 playlistWindow[2] 会变成 playlistWindow[1]，其 t 必须保留最后播放时刻）
-        if (isFinite(video.currentTime) && video.currentTime > 0.5
+        // ended 后已经清 0 的条目不再用 currentTime(=duration) 覆盖，避免「已看完」又被写成末尾。
+        if (!video._endedClear && isFinite(video.currentTime) && video.currentTime > 0.5
             && playlistWindow[2] && typeof playlistWindow[2] === 'object') {
             playlistWindow[2].t = video.currentTime;
         }
@@ -900,6 +901,10 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
     }
 
     // ---------------------------------------------------------------- single video player
+    // 恢复进度时，距结尾不足 1 秒的已保存进度视为「已看完」，一律从 0 开始，
+    // 避免切回视频后立即触发 ended、又自动跳到下一条（看起来像卡住）。
+    const RESUME_END_GUARD = 1.0;
+
     function loadVideoForIndex(idx) {
         if (videos.length === 0) return;
         // 当前视频来自 playlistWindow 中间格（索引 2）的 (uuid, t)
@@ -915,7 +920,17 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
         const seekT = (typeof entry.t === 'number' && isFinite(entry.t) && entry.t > 0)
             ? entry.t : 0;
         // 关闭随播：不管 entry.t 是多少，一律从头播（00:00:00）
-        video._pendingSeek = random ? seekT : 0;
+        let restoreT = random ? seekT : 0;
+        // 如果列表里已有 duration：近结尾的保存进度直接重置为 0。
+        // duration 未知时保持原值，等 loadedmetadata/durationchange 拿到真实 duration
+        // 后在 applyPendingSeek 里再判断。
+        if (restoreT > 0 && isFinite(v.duration) && v.duration > 0
+            && restoreT >= v.duration - RESUME_END_GUARD) {
+            restoreT = 0;
+        }
+        video._pendingSeek = restoreT;
+        // 新源开始加载：恢复正常进度记录（上一段的 ended 清空标记到此为止）
+        video._endedClear = false;
 
         if (v.hls && v.hlsReady && hlsCapable(v)) {
             video.pause();
@@ -1028,6 +1043,8 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
         if (videos.length === 0) return;
         const entry = playlistWindow[2];
         if (!entry) return;
+        // ended 后已清 0 的条目不再写回 currentTime(=duration)
+        if (video._endedClear) return;
         if (isFinite(video.currentTime) && video.currentTime > 0.5) {
             entry.t = video.currentTime;
             // 持久化（仍可走 positions2localStorage，但 data 应是 playlistWindow[2] 当前 t）
@@ -1071,7 +1088,8 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
             seekThumb.style.left = pctStr;
             seekLabel.textContent = fmtClock(video.currentTime) + ' / ' + fmtClock(_dur);
             // 实时保存当前播放进度到 playlistWindow 当前格 (uuid, t)（5 格队列，索引 2 = 当前）
-            if (playlistWindow.length === WINDOW_SIZE && playlistWindow[2]) {
+            // ended 后该视频已标记「已看完」，不再把 duration 写回保存进度。
+            if (!video._endedClear && playlistWindow.length === WINDOW_SIZE && playlistWindow[2]) {
                 const t = video.currentTime;
                 if (isFinite(t) && t >= 0) {
                     if (Math.abs((playlistWindow[2].t || 0) - t) >= 0.1) {
@@ -1285,6 +1303,12 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
             if (playing) ensurePlaying();
             return;
         }
+        // 已播到结尾：清空该视频保存的进度（标记已看完），并阻止后续定时器/切窗
+        // 把 currentTime(=duration) 再写回 entry.t；否则下次切回会从末尾恢复、立即再次 ended。
+        video._endedClear = true;
+        const endedEntry = playlistWindow[2];
+        if (endedEntry) endedEntry.t = 0;
+        if (endedEntry && endedEntry.uuid) positions.delete(endedEntry.uuid);
         if (vertAnim) return;
         const h = Math.max(1, feeds[1].clientHeight);
         vertAnimateTo(vertBaseTop - h, 1);
@@ -1549,20 +1573,34 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
         }
     });
 
-    // Video metadata: restore pending seek
-    video.addEventListener('loadedmetadata', () => {
+    // 把 _pendingSeek 应用到当前源：
+    // - duration 未知时返回 false，等后续 durationchange 再判断；
+    // - 距结尾不足 RESUME_END_GUARD 秒的保存进度一律回到 0（视为已看完）；
+    // - 其余正常中间进度原样 seek，行为不变。
+    function applyPendingSeek() {
         const ps = video._pendingSeek;
-        if (ps !== undefined && isFinite(ps)) {
-            if (ps <= 0) {
-                // 顺序模式（关闭随播）：每个视频第一个动作就是回到 00:00:00
-                try { video.currentTime = 0; } catch (_) {}
-            } else if (ps < video.duration - 0.3) {
-                video.currentTime = ps;
-            }
-        } else if (!random) {
+        if (ps === undefined || !isFinite(ps)) return false;
+        const dur = video.duration;
+        if (!isFinite(dur) || dur <= 0) return false;   // duration 未知：等 metadata/durationchange
+        if (ps <= 0 || ps >= dur - RESUME_END_GUARD) {
+            // 顺序模式 / 已看完 / 近结尾：回到 00:00:00
             try { video.currentTime = 0; } catch (_) {}
+        } else if (ps < dur - 0.3) {
+            try { video.currentTime = ps; } catch (_) {}
         }
         video._pendingSeek = undefined;
+        return true;
+    }
+
+    // Video metadata: restore pending seek
+    video.addEventListener('loadedmetadata', () => {
+        if (!applyPendingSeek() && !random) {
+            try { video.currentTime = 0; } catch (_) {}
+        }
+    });
+    // 个别源在 loadedmetadata 时 duration 仍为 NaN，等 durationchange 再补做一次
+    video.addEventListener('durationchange', () => {
+        if (video._pendingSeek !== undefined) applyPendingSeek();
     });
 
     // 缓冲完成后自动播放（playing=true 时才触发；含自动播放策略静音兜底，绝不停在暂停态）
