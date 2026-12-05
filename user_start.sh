@@ -40,10 +40,20 @@ if [ ! -f src/obs/server.py ]; then
 fi
 
 log "启动: python3 src/obs/server.py (PORT=$PORT UPLOAD_DIR=obs HLS_DIR=obs_shards LOG_DIR=logs)"
-# 优先使用项目自带静态 ffmpeg/ffprobe（bin/），使 HLS 转码与视频时长探测可用
-if [ -x "$PROJECT_DIR/bin/ffmpeg" ]; then
-    export PATH="$PROJECT_DIR/bin:$PATH"
-    log "已启用内置 ffmpeg: $PROJECT_DIR/bin/ffmpeg"
+# 优先使用项目挂载的静态 ffmpeg/ffprobe（bin/），使 HLS 转码与视频时长探测可用。
+# FFMPEG_DIR / FFMPEG_BIN / FFPROBE_BIN 均可由环境覆盖；PATH 前置保持幂等。
+FFMPEG_DIR="${FFMPEG_DIR:-$PROJECT_DIR/bin}"
+FFMPEG_BIN="${FFMPEG_BIN:-$FFMPEG_DIR/ffmpeg}"
+FFPROBE_BIN="${FFPROBE_BIN:-$FFMPEG_DIR/ffprobe}"
+if [ -x "$FFMPEG_BIN" ] && [ -x "$FFPROBE_BIN" ]; then
+    case ":$PATH:" in
+        *":$FFMPEG_DIR:"*) ;;
+        *) export PATH="$FFMPEG_DIR:$PATH" ;;
+    esac
+    export FFMPEG_BIN FFPROBE_BIN
+    log "已启用挂载 ffmpeg: $FFMPEG_BIN (ffprobe: $FFPROBE_BIN)"
+else
+    log "[WARN] 未找到可执行 ffmpeg/ffprobe: $FFMPEG_BIN / $FFPROBE_BIN"
 fi
 # 幂等安装依赖（重建容器后不依赖镜像层里的 pip 包）
 python3 -m pip install -q --break-system-packages -r requirements.txt >> logs/pip_boot.log 2>&1 || true
