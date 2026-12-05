@@ -1945,6 +1945,43 @@ async def homepage(request: Request, sort: str = Query("time")):
                 }
             }
 
+            // 同步读取剪贴板内容（必须在 paste 事件里、任何 await 之前调用）。
+            // Chrome 在 paste 事件结束后会把 clipboardData.files/items 置空（保护模式），
+            // 晚读会得到空列表；目录 entry 与 File 对象都要在这里一次性取出。
+            function snapshotClipboardPaste(cb) {
+                const out = { files: [], dirEntries: [], fileEntries: [],
+                              hasDirectory: false, text: '' };
+                if (!cb) return out;
+                if (cb.items) {
+                    for (let i = 0; i < cb.items.length; i++) {
+                        const it = cb.items[i];
+                        if (!it || it.kind !== 'file') continue;
+                        let ent = null;
+                        try { ent = it.webkitGetAsEntry ? it.webkitGetAsEntry() : null; } catch (err) { ent = null; }
+                        if (ent && ent.isDirectory) {
+                            out.hasDirectory = true;
+                            out.dirEntries.push(ent);
+                        } else if (ent && ent.isFile) {
+                            out.fileEntries.push(ent);
+                        }
+                    }
+                }
+                if (cb.files && cb.files.length) {
+                    for (let i = 0; i < cb.files.length; i++) out.files.push(cb.files[i]);
+                }
+                if (out.files.length === 0 && cb.items) {
+                    for (let i = 0; i < cb.items.length; i++) {
+                        const it = cb.items[i];
+                        if (it && it.kind === 'file' && typeof it.getAsFile === 'function') {
+                            const f = it.getAsFile();
+                            if (f) out.files.push(f);
+                        }
+                    }
+                }
+                try { out.text = (cb.getData && cb.getData('text/plain')) || ''; } catch (err) { out.text = ''; }
+                return out;
+            }
+
             // 人类可读的文件大小（使用位置：showPasteConfirm 列表）
             function fmtSize(bytes) {
                 if (bytes === null || bytes === undefined || isNaN(bytes)) return '';
@@ -2796,48 +2833,71 @@ async def homepage(request: Request, sort: str = Query("time")):
             const submitMagnet = submitDlLink;   // 粘贴入口沿用旧名字
 
             // 页面任意位置粘贴：优先用 Entry API 还原文件夹结构；纯文本粘贴保持默认行为
-            document.addEventListener('paste', async (e) => {
+            // 页面粘贴统一入口（捕获阶段）：先同步分流「文件夹 / 文件 / 文本」。
+            // 文件与文本同时存在时文件优先，绝不把文件名/路径 append 到公告栏。
+            document.addEventListener('paste', function (e) {
                 const cb = (e && e.clipboardData) || window.clipboardData;
                 if (!cb) return;
-                let entRes = null;
-                try { entRes = await entriesFromClipboard(cb); } catch (err) { entRes = null; }
-                if (entRes && (entRes.groups.length > 0 || entRes.looseFiles.length > 0)) {
+                const snap = snapshotClipboardPaste(cb);
+                if (snap.hasDirectory || snap.files.length > 0) {
+                    // 文件/文件夹路径已经消费本次 Ctrl+V；清掉公告栏的 250ms
+                    // 异步文本兜底，避免文件粘贴后又提示“剪贴板为空”。
+                    const na = document.getElementById('notice-content');
+                    if (na) na.__ctrlVPending = 0;
+                }
+
+                // 1) 文件夹：保留目录层级，交给现有文件夹 init/PUT/zip 流程
+                if (snap.hasDirectory) {
                     e.preventDefault();
-                    if (entRes.hasDirs && entRes.groups.length > 0) {
-                        showFolderConfirm(entRes.groups, entRes.looseFiles, false, false);
-                    } else {
-                        showPasteConfirm(entRes.looseFiles.map((f, i) => withPasteName(f, i)));
-                    }
-                    return;
-                }
-                const raw = collectPasteFiles(cb);
-                if (raw.length === 0) {
-                    // 没有文件：磁力链接或 http(s) 下载链接都直接交给下载器；
-                    // 其它纯文本不拦，保持浏览器默认粘贴行为
-                    let text = '';
-                    try { text = (cb.getData && cb.getData('text/plain')) || ''; } catch (err) { text = ''; }
-                    const m = text.match(/magnet:\?[^\s"']+/i);
-                    if (m) {
-                        e.preventDefault();
-                        submitMagnet(m[0]);
-                    } else {
-                        const u = text.match(/https?:\/\/[^\s"'<>]+/i);
-                        if (u) {
-                            e.preventDefault();
-                            submitDlLink(u[0]);
+                    e.stopPropagation();
+                    const roots = snap.dirEntries.concat(snap.fileEntries);
+                    (async function () {
+                        let res = null;
+                        try { res = await collectEntriesFromRoots(roots); } catch (err) { res = null; }
+                        if (res && (res.groups.length > 0 || res.looseFiles.length > 0)) {
+                            showFolderConfirm(res.groups, res.looseFiles, false, false);
+                        } else {
+                            const st = document.getElementById('formUploadStatus');
+                            if (st) {
+                                st.textContent = '粘贴的文件夹为空，未发现可上传文件';
+                                setTimeout(function () { st.textContent = ''; }, 3000);
+                            }
                         }
-                    }
+                    })();
                     return;
                 }
-                e.preventDefault();
-                const named = raw.map((f, i) => withPasteName(f, i));
-                // 单个文件保持原有粘贴弹窗；多个文件但拿不到目录结构时如实提示
-                if (named.length === 1) {
-                    showPasteConfirm(named);
-                } else {
-                    showFolderConfirm([{ folderName: '粘贴文件', files: named, emptyDirs: [] }], [], true, false);
+
+                // 2) 文件/图片：直接走既有 uploadFiles（单文件/多文件同一入口）
+                if (snap.files.length > 0) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const named = snap.files.map(function (f, i) { return withPasteName(f, i); });
+                    const st = document.getElementById('formUploadStatus');
+                    if (st) st.textContent = '检测到剪贴板文件，开始上传...';
+                    uploadFiles(named);
+                    return;
                 }
-            });
+
+                // 3) 纯文本：可编辑区域交给公告栏自己的 paste（append）；
+                //    非编辑区域保留原来的磁力/直链下载确认。
+                if (snap.text) {
+                    const tgt = e.target;
+                    const editable = !!(tgt && (tgt.tagName === 'TEXTAREA' || tgt.tagName === 'INPUT'
+                        || tgt.isContentEditable
+                        || (tgt.closest && tgt.closest('textarea, input, [contenteditable="true"]'))));
+                    if (editable) return;
+                    const m = snap.text.match(/magnet:\\?[^\\s"']+/i);
+                    const u = m ? null : snap.text.match(/https?:\\/\\/[^\\s"'<>]+/i);
+                    const link = m ? m[0] : (u ? u[0] : '');
+                    if (link) {
+                        e.preventDefault();
+                        if (typeof showLinkConfirm === 'function') showLinkConfirm(link);
+                        else if (m && typeof submitMagnet === 'function') submitMagnet(link);
+                        else if (typeof submitDlLink === 'function') submitDlLink(link);
+                    }
+                }
+            }, true);
+
 
             document.addEventListener('DOMContentLoaded', () => {
                 const zone = document.getElementById('uploadZone');
@@ -3055,6 +3115,16 @@ async def homepage(request: Request, sort: str = Query("time")):
                     }
                     noticeArea.addEventListener('paste', function (ev) {
                         var cb = ev.clipboardData || window.clipboardData;
+                        // 文件/文件夹粘贴由 document 捕获阶段统一处理；这里绝不能把
+                        // 文件当成空文本去读异步剪贴板（否则会误报“剪贴板为空”）。
+                        if (cb) {
+                            if (cb.files && cb.files.length) return;
+                            if (cb.items) {
+                                for (var fi = 0; fi < cb.items.length; fi++) {
+                                    if (cb.items[fi] && cb.items[fi].kind === 'file') return;
+                                }
+                            }
+                        }
                         var t = '';
                         if (cb) {
                             try { t = cb.getData('text/plain') || ''; } catch (err) { t = ''; }
