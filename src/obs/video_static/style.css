@@ -683,3 +683,23 @@ html, body {
     cursor: pointer;
 }
 .cancel-btn:hover { background: #5a5a5c; }
+
+/* R32: /video 长按防选中 —— 只作用于本页根容器 .video-page（index.html 的 <body>）。
+   主页面 / 不加载本文件，也不写全局 html/body 规则；input/textarea/contenteditable 仍可选中。 */
+.video-page,
+.video-page * {
+    -webkit-user-select: none;
+    -moz-user-select: none;
+    -ms-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+}
+.video-page input,
+.video-page textarea,
+.video-page [contenteditable="true"] {
+    -webkit-user-select: text;
+    -moz-user-select: text;
+    -ms-user-select: text;
+    user-select: text;
+    -webkit-touch-callout: default;
+}
