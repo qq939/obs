@@ -146,6 +146,15 @@ def get_hls_dir() -> str:
 # ============================================================================
 
 VIDEO_EXTS = {".mp4", ".webm", ".ogv", ".mov", ".m4v", ".mkv"}
+# 媒体策略：只有 MKV 走 HLS；MP4/M4V/MOV 走 faststart 副本。
+HLS_EXTS = {".mkv"}
+FASTSTART_EXTS = (".mp4", ".m4v", ".mov")
+FASTSTART_DIRNAME = os.environ.get("FASTSTART_DIRNAME", ".faststart")
+FASTSTART_TIMEOUT = int(os.environ.get("FASTSTART_TIMEOUT", "1800"))
+
+
+def is_hls_candidate(filename: str) -> bool:
+    return os.path.splitext(filename or "")[1].lower() in HLS_EXTS
 
 # ---------------------------------------------------------------------------
 # HLS 生成配置（全局参数，使用位置见行内注释）
@@ -153,7 +162,7 @@ VIDEO_EXTS = {".mp4", ".webm", ".ogv", ".mov", ".m4v", ".mkv"}
 # HLS_GEN_VERSION: 产物版本号，写入 hls/<name>/meta.json；hls_exists 会用它与源文件 size 校验，
 #   版本号递增（或源文件被替换）会让旧产物自动失效并重新生成。
 #   使用位置：hls_exists 校验、write_hls_meta 写入
-HLS_GEN_VERSION = 4
+HLS_GEN_VERSION = 6
 # HLS_SEGMENT_BYTES: 单个 TS 分片目标大小 4MiB（GOP 对齐，实际略有浮动）
 #   使用位置：build_hls_args 的 -hls_segment_size
 HLS_SEGMENT_BYTES = 4 * 1024 * 1024
@@ -260,7 +269,10 @@ def hls_slow_timeout_snapshot() -> Dict[str, dict]:
 def hls_exists(filename: str) -> bool:
     """检查 HLS 是否为「有效且与当前源文件匹配」的产物。
     需要 index.m3u8 + meta.json，且 meta.version == HLS_GEN_VERSION、meta.size == 源文件大小；
-    源文件不存在（孤儿产物）或版本过期都视为未生成，交由定时任务重新生成。"""
+    源文件不存在（孤儿产物）或版本过期都视为未生成，交由定时任务重新生成。
+    只有 MKV 有 HLS；MP4/M4V/MOV 使用 faststart，不允许 HLS 产物。"""
+    if not is_hls_candidate(filename):
+        return False
     d = os.path.join(get_hls_dir(), filename)
     m3u8 = os.path.join(d, "index.m3u8")
     meta_path = os.path.join(d, "meta.json")
@@ -343,36 +355,38 @@ def detect_rotation(file_path: str) -> int:
     return 0
 
 def can_remux(src_path: str, codecs: Dict[str, Optional[str]], rotation: int) -> bool:
-    """H.264(+AAC/MP3) 且未旋转的 mp4/m4v 可直接 -c copy remux，无需重编码"""
+    """H.264 且未旋转的 MKV 可只 copy 视频流，音频单独转 AAC。
+    仅 MKV 进入 HLS；MP4/M4V/MOV 走 faststart。"""
     if rotation != 0:
         return False
     if codecs.get("video") != "h264":
         return False
-    audio = codecs.get("audio")
-    if audio and audio not in ("aac", "mp3"):
-        return False
-    return os.path.splitext(src_path)[1].lower() in (".mp4", ".m4v")
+    return os.path.splitext(src_path)[1].lower() in HLS_EXTS
 
 def build_hls_args(src_path: str, codecs: Dict[str, Optional[str]], rotation: int) -> List[str]:
-    """构造 ffmpeg 参数。以 cwd=输出目录运行，使 playlist 里引用相对文件名 seg-%05d.ts，
-    从而能通过 /hls/<name>/ 正常访问。
-    旋转过的源必须重编码：ffmpeg 的自动旋转会烘焙进像素，播放器才能看到正立画面。"""
-    args = ["-y", "-i", src_path, "-map", "0:v:0"]
-    if codecs.get("audio"):
-        args += ["-map", "0:a:0"]
+    """构造 MKV HLS 参数（cwd=输出目录，playlist 使用相对分片名）。
+    显式白名单：1 路视频 + 1 路音频；内嵌字幕/附件/字体/data/chapter 全部丢弃。"""
+    args = ["-y", "-i", src_path,
+            "-sn",
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-map_metadata", "-1",
+            "-map_chapters", "-1"]
     common = [
         "-f", "hls",
-        "-hls_segment_size", str(HLS_SEGMENT_BYTES),
+        "-hls_time", "6",
         "-hls_list_size", "0",
         "-hls_playlist_type", "vod",
         "-hls_segment_filename", "seg-%05d.ts",
         "index.m3u8",
     ]
     if can_remux(src_path, codecs, rotation):
-        return args + ["-c", "copy"] + common
+        args += ["-c:v", "copy"]
+        args += ["-c:a", "aac", "-ac", "2", "-b:a", "128k"] if codecs.get("audio") else ["-an"]
+        return args + common
     args += ["-c:v", "libx264", "-preset", "medium", "-crf", "23",
              "-pix_fmt", "yuv420p", "-vf", "scale='min(1920,iw)':-2"]
-    args += ["-c:a", "aac", "-b:a", "128k"] if codecs.get("audio") else ["-an"]
+    args += ["-c:a", "aac", "-ac", "2", "-b:a", "128k"] if codecs.get("audio") else ["-an"]
     return args + common
 
 def _get_hls_lock(name: str) -> asyncio.Lock:
@@ -497,7 +511,7 @@ def _list_missing_hls() -> List[str]:
     pending: List[str] = []
     try:
         for name in sorted(os.listdir(upload_dir)):
-            if os.path.splitext(name)[1].lower() not in VIDEO_EXTS:
+            if not is_hls_candidate(name):
                 continue
             if not os.path.isfile(os.path.join(upload_dir, name)):
                 continue
@@ -810,7 +824,8 @@ def build_video_index() -> dict:
                 "duration": duration,
                 "url": f"/obs/{quote(name)}",
                 "hls": f"/hls/{quote(name)}/index.m3u8",
-                "hlsReady": hls_exists(name),
+                "hlsReady": hls_exists(name) if is_hls_candidate(name) else False,
+                "hlsVersion": HLS_GEN_VERSION if is_hls_candidate(name) else 0,
                 "_probe": prev is None or prev.get("size") != st.st_size or prev.get("mtime") != st.st_mtime,
             })
 
@@ -914,13 +929,16 @@ def list_video_files() -> List[dict]:
             continue
         old = cached.get(name)
         same = bool(old and old.get("size") == st.st_size and old.get("mtime") == st.st_mtime)
+        hls_ok = is_hls_candidate(name)
         if same:
             duration = float(old.get("duration") or 0.0)
-            # HLS 目录在 9p 挂载上逐个 exists 很慢；文件没变时复用索引里的 hlsReady
-            hls_ready = bool(old.get("hlsReady")) if "hlsReady" in old else hls_exists(name)
+            # 只有 MKV 有 HLS；版本变化时缓存必须失效。
+            hls_ready = bool(old.get("hlsReady")) if (
+                hls_ok and old.get("hlsVersion") == HLS_GEN_VERSION
+            ) else (hls_exists(name) if hls_ok else False)
         else:
             duration = None      # 新文件/改过 → 下面补探测
-            hls_ready = hls_exists(name)
+            hls_ready = hls_exists(name) if hls_ok else False
             stale = True
         videos.append({
             "name": name,
@@ -930,6 +948,7 @@ def list_video_files() -> List[dict]:
             "url": f"/obs/{quote(name)}",
             "hls": f"/hls/{quote(name)}/index.m3u8",
             "hlsReady": hls_ready,
+            "hlsVersion": HLS_GEN_VERSION if hls_ok else 0,
         })
 
     if len(cached) != len(videos):
@@ -5512,6 +5531,147 @@ async def subs_file(filename: str, request: Request):
     return FileResponse(path, media_type="text/vtt; charset=utf-8")
 
 
+def get_faststart_dir() -> str:
+    return os.path.join(get_upload_dir(), FASTSTART_DIRNAME)
+
+
+def _faststart_rel(src_path: str) -> Optional[str]:
+    try:
+        rel = os.path.relpath(src_path, get_upload_dir())
+    except ValueError:
+        return None
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+        return None
+    return rel
+
+
+def faststart_cache_path(src_path: str) -> Optional[str]:
+    if os.path.splitext(src_path)[1].lower() not in FASTSTART_EXTS:
+        return None
+    rel = _faststart_rel(src_path)
+    if not rel:
+        return None
+    dst = os.path.join(get_faststart_dir(), rel)
+    meta_path = dst + ".meta.json"
+    try:
+        if not (os.path.isfile(dst) and os.path.getsize(dst) > 0):
+            return None
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        st = os.stat(src_path)
+        if int(meta.get("size") or -1) != st.st_size:
+            return None
+        if abs(float(meta.get("mtime") or 0.0) - st.st_mtime) > 0.01:
+            return None
+        return dst
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+_FASTSTART_BUILD_LOCK = threading.Lock()
+_FASTSTART_BUILDING = set()
+_FASTSTART_BUILDING_LOCK = threading.Lock()
+
+
+def build_faststart_cache(src_path: str) -> dict:
+    name = os.path.basename(src_path)
+    ext = os.path.splitext(src_path)[1].lower()
+    if ext not in FASTSTART_EXTS:
+        return {"ok": False, "name": name, "error": "not mp4"}
+    rel = _faststart_rel(src_path)
+    if not rel:
+        return {"ok": False, "name": name, "error": "outside upload dir"}
+    dst = os.path.join(get_faststart_dir(), rel)
+    try:
+        os.makedirs(os.path.dirname(dst) or get_faststart_dir(), exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "name": name, "error": "mkdir: %s" % exc}
+    tmp = dst + ".tmp.%d" % os.getpid()
+    ffmpeg = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg") or "ffmpeg"
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", src_path,
+           "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmp]
+    try:
+        with _FASTSTART_BUILD_LOCK:
+            st_before = os.stat(src_path)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=FASTSTART_TIMEOUT)
+            if proc.returncode != 0:
+                raise RuntimeError((proc.stderr or "").strip()[:300] or ("ffmpeg rc=%d" % proc.returncode))
+            st_after = os.stat(src_path)
+            if (st_after.st_size, st_after.st_mtime) != (st_before.st_size, st_before.st_mtime):
+                raise RuntimeError("source changed during remux")
+            os.replace(tmp, dst)
+            meta_tmp = dst + ".meta.json.tmp.%d" % os.getpid()
+            with open(meta_tmp, "w", encoding="utf-8") as f:
+                json.dump({"size": st_before.st_size, "mtime": round(st_before.st_mtime, 3),
+                           "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                           "src": rel}, f, ensure_ascii=False)
+            os.replace(meta_tmp, dst + ".meta.json")
+        log_line("[faststart] 已生成 %s（%d 字节）" % (rel, os.path.getsize(dst)))
+        return {"ok": True, "name": name, "path": dst, "size": os.path.getsize(dst)}
+    except Exception as exc:
+        for path in (tmp, dst + ".meta.json.tmp.%d" % os.getpid()):
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+        log_line("[faststart] 生成失败 %s：%s" % (rel, exc))
+        return {"ok": False, "name": name, "error": str(exc)}
+
+
+def _kick_faststart_build(src_path: str) -> bool:
+    if os.path.splitext(src_path)[1].lower() not in FASTSTART_EXTS:
+        return False
+    rel = _faststart_rel(src_path)
+    if not rel:
+        return False
+    with _FASTSTART_BUILDING_LOCK:
+        if rel in _FASTSTART_BUILDING:
+            return False
+        _FASTSTART_BUILDING.add(rel)
+
+    def _run():
+        try:
+            if not faststart_cache_path(src_path):
+                build_faststart_cache(src_path)
+        except Exception as exc:
+            log_line("[faststart] 后台生成异常 %s：%s" % (rel, exc))
+        finally:
+            with _FASTSTART_BUILDING_LOCK:
+                _FASTSTART_BUILDING.discard(rel)
+
+    threading.Thread(target=_run, name="faststart-build", daemon=True).start()
+    return True
+
+
+@app.post("/api/video/faststart")
+async def api_video_faststart(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if body.get("all"):
+        names = [v.get("name") for v in await asyncio.to_thread(list_video_files)
+                 if v.get("name")]
+    else:
+        names = [str(body.get("name") or "").strip()]
+    results = []
+    for n in names:
+        if not n:
+            continue
+        src = os.path.join(get_upload_dir(), n)
+        if not os.path.isfile(src):
+            results.append({"ok": False, "name": n, "error": "not found"})
+            continue
+        if faststart_cache_path(src):
+            results.append({"ok": True, "name": n, "cached": True})
+            continue
+        results.append(await asyncio.to_thread(build_faststart_cache, src))
+    return JSONResponse({"ok": all(r.get("ok") for r in results), "results": results})
+
+
 @app.get("/obs/{filename:path}")
 async def obs_file(filename: str, request: Request):
     """访问 obs 目录下的文件。
@@ -5520,23 +5680,32 @@ async def obs_file(filename: str, request: Request):
     只回 200 整文件时（uvicorn 直连、前面没有 nginx 的部署）会一直卡在 0:00。"""
     upload_dir = getattr(app.state, "upload_dir", get_upload_dir())
     file_path = os.path.join(upload_dir, unquote(filename))
-    if not os.path.exists(file_path):
+    if not os.path.isfile(file_path):
         raise HTTPException(status_code=404, detail="File not found")
 
-    size = os.path.getsize(file_path)
+    # MP4/M4V/MOV 优先返回 moov 前置的 faststart 副本；缺失时回退原文件并后台生成。
+    served_path = faststart_cache_path(file_path)
+    cache_state = "hit"
+    if not served_path:
+        served_path = file_path
+        cache_state = "building" if _kick_faststart_build(file_path) else "miss"
+
+    size = os.path.getsize(served_path)
     media_type = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+    cache_header = {"X-Faststart": cache_state}
     range_header = request.headers.get("range")
     span = _parse_byte_range(range_header, size) if range_header else None
 
     if span is None:
-        resp = FileResponse(file_path, media_type=media_type)
+        resp = FileResponse(served_path, media_type=media_type)
         resp.headers["Accept-Ranges"] = "bytes"
+        resp.headers.update(cache_header)
         return resp
 
     start, end = span
 
     async def _iter():
-        async with aiofiles.open(file_path, "rb") as f:
+        async with aiofiles.open(served_path, "rb") as f:
             await f.seek(start)
             remaining = end - start + 1
             while remaining > 0:
@@ -5551,6 +5720,7 @@ async def obs_file(filename: str, request: Request):
         "Content-Length": str(end - start + 1),
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-store",
+        "X-Faststart": cache_state,
     })
 
 @app.get("/videos")
@@ -6918,9 +7088,13 @@ async def hls_playlist(filename: str, path: str):
         raise HTTPException(status_code=404, detail="文件不存在")
 
     if path.endswith(".m3u8"):
-        return FileResponse(file_path, media_type="application/vnd.apple.mpegurl")
+        resp = FileResponse(file_path, media_type="application/vnd.apple.mpegurl")
+        resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return resp
     else:
-        return FileResponse(file_path, media_type="video/mp2t")
+        resp = FileResponse(file_path, media_type="video/mp2t")
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return resp
 
 @app.post("/compress/{filename}")
 async def compress_video(filename: str):
@@ -7884,6 +8058,11 @@ async def hls_build(request: Request):
     name = (body.get("name") or "").strip() if isinstance(body, dict) else ""
     if not name:
         return JSONResponse({"ok": False, "error": "缺 name"}, status_code=400)
+    if not is_hls_candidate(name):
+        return JSONResponse({
+            "ok": False, "ready": False,
+            "error": "只有 MKV 生成 HLS；MP4/M4V/MOV 使用 faststart 副本",
+        }, status_code=400)
     if hls_exists(name):
         return JSONResponse({"ok": True, "ready": True})
     if hls_slow_timeout_get(name):
