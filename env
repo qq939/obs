@@ -1,2 +1,4 @@
 BACKUP_MYSQL_DATABASE=obs
 MYSQL_DATABASE=obs
+FFMPEG_BIN=/home/agent/.claude/workspace/project/bin/ffmpeg
+FFPROBE_BIN=/home/agent/.claude/workspace/project/bin/ffprobe
