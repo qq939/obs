@@ -93,6 +93,9 @@
     let castHint = '';
     let castHintUntil = 0;
     let castSyncTimer = 0;
+// 上次真正发给服务端的进度：位置变化 <0.75s 且暂停/倍速没变时不再刷 ctl。
+// 电视端 VideoView seek 一次会重新缓冲，500ms 一条 ctl 会让 HLS 一直卡。
+let castCtlLast = { pos: -1, paused: null, rate: -1 };
     let tvOnline = false;
     let tvAddr = '';
     // 投屏开关的创建依赖 AirPlay 按钮存在，所以真正的函数放在那个 if 块里；
@@ -1711,6 +1714,15 @@
             if (!v) return;
             // 倒放（第一页 -3x）电视放不了，这一拍不推倍速，只跟着暂停/进度
             const rate = v.playbackRate > 0.1 ? v.playbackRate : 0;
+            const paused = !!v.paused;
+            const pos = v.currentTime || 0;
+            const last = castCtlLast;
+            if (last.paused === paused
+                && Math.abs(rate - last.rate) < 0.05
+                && Math.abs(pos - last.pos) < 0.75) {
+                return;
+            }
+            castCtlLast = { pos, paused, rate };
             fetch('/api/cast/ctl', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -1771,6 +1783,7 @@
                     // 也进入“已投屏”状态，否则同一按钮再点只会重复开始，永远发不出停止。
                     castOn = true;
                     castFile = want;
+                    castCtlLast = { pos: -1, paused: null, rate: -1 };
                     castSyncStart();
                     if (!res.ok) hintCast('已发送，等待电视', 3000);
                 } else {
