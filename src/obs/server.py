@@ -1150,6 +1150,16 @@ async def api_net():
     })
 
 
+@app.get("/api/env-check")
+async def env_check():
+    """冒烟/诊断用：只暴露非敏感运行配置，确认重建后 env 没丢。"""
+    keys = ["SITE_NAME", "OCS_SERVER_NAME", "OCS_PUBLIC_BASE",
+            "OCS_TV_PUBLIC_BASE", "OCS_LOCAL_BASE", "URL_HEAD",
+            "HLS_CRON_ENABLED", "HLS_TIMEOUT_SECONDS",
+            "FFMPEG_BIN", "FFPROBE_BIN"]
+    return JSONResponse({k: os.environ.get(k) for k in keys})
+
+
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     # HEAD 也要支持：面板/其它服务用 HEAD 探活，只注册 GET 会返回 405
@@ -5895,11 +5905,21 @@ def _split_host(host: str):
     return host, _TV_PORT_DEFAULT
 
 
-def _tv_candidates() -> list:
-    """候选电视地址，去重后按优先级排：公网注册表（唯一外部来源）。"""
+def _tv_candidates(include_public: bool = True) -> list:
+    """候选电视地址，去重后按优先级排：本地报到 → 最近成功 → 公网注册表。
+
+    本地报到是电视直接 POST /api/tv/announce 的落库记录，不依赖公网回环：
+    容器重建后公网注册表冷启动/超时的时候，仍能在同一内网探到电视。"""
     out = []
-    for rec in _fetch_public_tv_registry():
+    for rec in _tv_registry_snapshot():
         out.append("%s:%s" % (rec.get("ip"), rec.get("port") or _TV_PORT_DEFAULT))
+    with _TV_PROBE_LOCK:
+        good = dict(_TV_LAST_GOOD["tv"]) if _TV_LAST_GOOD["tv"] else None
+    if good and good.get("ip"):
+        out.append("%s:%s" % (good.get("ip"), good.get("port") or _TV_PORT_DEFAULT))
+    if include_public:
+        for rec in _fetch_public_tv_registry():
+            out.append("%s:%s" % (rec.get("ip"), rec.get("port") or _TV_PORT_DEFAULT))
     seen, unique = set(), []
     for h in out:
         if h and h not in seen:
@@ -5923,6 +5943,21 @@ def _probe_one(ip: str, port: int) -> Optional[dict]:
             "ver": info.get("ver") or "", "source": "probe"}
 
 
+def _probe_hosts(hosts) -> Optional[dict]:
+    """并行探测一组 host:port，返回第一个响应的电视。"""
+    pairs = [p for p in (_split_host(h) for h in hosts) if p]
+    if not pairs:
+        return None
+    try:
+        with ThreadPoolExecutor(max_workers=min(16, len(pairs))) as pool:
+            for res in pool.map(lambda p: _probe_one(*p), pairs):
+                if res:
+                    return res
+    except Exception as exc:
+        log_line("[cast] 探测电视失败：%s" % exc)
+    return None
+
+
 def _discover_tv(force: bool = False) -> Optional[dict]:
     """探测电视是否在线（结果缓存 3 秒）。在线返回 {ip,port,name,ver}，否则 None。
 
@@ -5934,19 +5969,10 @@ def _discover_tv(force: bool = False) -> Optional[dict]:
         if not force and now - _TV_PROBE_CACHE["at"] < _TV_PROBE_TTL:
             tv = _TV_PROBE_CACHE["tv"]
             return dict(tv) if tv else None
-    found = None
-    pairs = [p for p in (_split_host(h) for h in _tv_candidates()) if p]
-    if pairs:
-        # 并行探测：候选里可能有不可达网段（比如 192.168.8.x），串行会把接口拖到十几秒，
-        # 页面以为服务挂了。并行后整体耗时≈单次超时。
-        try:
-            with ThreadPoolExecutor(max_workers=min(16, len(pairs))) as pool:
-                for res in pool.map(lambda p: _probe_one(*p), pairs):
-                    if res:
-                        found = res
-                        break
-        except Exception as exc:
-            log_line("[cast] 探测电视失败：%s" % exc)
+    # 先探本地报到 + 最近成功（不走公网，重建后也能立刻用）；都探不到再刷新公网注册表。
+    found = _probe_hosts(_tv_candidates(include_public=False))
+    if not found:
+        found = _probe_hosts(_tv_candidates(include_public=True))
     now = time.time()
     with _TV_PROBE_LOCK:
         _TV_PROBE_CACHE["at"] = now
@@ -6067,9 +6093,24 @@ def _push_play(tv: dict, name: str, seq: int, base: str) -> bool:
     req = urllib_request.Request(url, data=b"", method="POST")
     try:
         with urllib_request.urlopen(req, timeout=2.5) as resp:
-            ok = 200 <= resp.status < 300
+            status = resp.status
+            text = resp.read(200).decode("utf-8", "replace").strip()
+        data = {}
+        if text:
+            try:
+                data = json.loads(text)
+            except Exception:
+                data = {}
+        if isinstance(data, dict) and data.get("ok") is False:
+            log_line("[cast] 电视拒绝 /play tv=%s status=%s body=%s"
+                     % (tv["ip"], status, text[:160]))
+            return False
+        ok = 200 <= status < 300
         if ok:
             _remember_tv(tv)
+        else:
+            log_line("[cast] 电视拒绝 /play tv=%s status=%s body=%s"
+                     % (tv["ip"], status, text[:160]))
         return ok
     except Exception as exc:
         log_line("[cast] 推送到 %s 失败：%s" % (tv["ip"], exc))
@@ -6193,10 +6234,14 @@ async def cast_status():
     # 非阻塞：只读缓存。优先本次探测，过期后回退最近一次成功 probe/push 的电视，
     # 避免探测偶发失败导致 tv_ip/tv_ver 在 null 与真实值之间抖动。
     fresh_tv, last_tv, last_age = _tv_cache_view()
-    tv = fresh_tv or last_tv
+    local_tvs = _tv_registry_snapshot()
+    local_tv = local_tvs[0] if local_tvs else None
+    tv = fresh_tv or last_tv or local_tv
     _kick_tv_probe()
     polled = bool(seen) and (time.time() - seen) < 10
-    online = bool(_TV_WS) or polled or bool(fresh_tv) or (
+    # 本机收到过电视报到（15 分钟 TTL 内）就算在线：电视只跟它选中的那台服务器建
+    # WS，别的服务器不能因此显示「电视不在线」。
+    online = bool(_TV_WS) or polled or bool(fresh_tv) or bool(local_tv) or (
         last_age is not None and last_age <= _TV_ONLINE_GRACE)
     return JSONResponse({"tv_online": online, "seq": seq, "acked": acked,
                          "age": round(time.time() - seen, 1) if seen else None,
@@ -6541,8 +6586,11 @@ async def cast_play(request: Request):
     # 探到电视就直接推过去（不用等它轮询，也不要求它连的是本机）；探不到就走原来的轮询通道。
     tv = await asyncio.to_thread(_discover_tv, True)
     pushed = False
+    play_base = None
     if tv and name:
-        pushed = await asyncio.to_thread(_push_play, tv, name, state["seq"], _tv_play_base(tv))
+        play_base = _tv_play_base(tv)
+        log_line("[cast] play base=%s tv=%s file=%s" % (play_base, tv.get("ip"), name))
+        pushed = await asyncio.to_thread(_push_play, tv, name, state["seq"], play_base)
     elif tv:
         # 空 file 是停止投屏：必须把 stop 推到电视，不能只改服务端状态。
         pushed = await asyncio.to_thread(_push_stop, tv)
@@ -6554,6 +6602,7 @@ async def cast_play(request: Request):
         _remember_tv(tv)
     state["pushed"] = pushed
     state["tv_ip"] = tv["ip"] if tv else None
+    state["base"] = play_base
     log_line("[cast] " + ("停止" if not name else name) + (" → 推送 %s" % tv["ip"] if pushed else ""))
     return JSONResponse(state)
 

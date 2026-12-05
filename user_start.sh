@@ -81,6 +81,16 @@ python3 -m pip install -q --break-system-packages -r requirements.txt >> logs/pi
 # 页面里的接口主机候选：第一项必须是**手机/电视也能访问的地址**。
 # 原来是 http://localhost:19082，手机打开时会连到手机自己 → ERR_ADDRESS_UNREACHABLE。
 export SITE_NAME="ocs"
+# 重建后必须保留的身份与对外地址：这些值以前只在旧容器 env 里，重建就丢。
+# 代码虽有 SITE_NAME/url_head 回退，但显式写进启动脚本才不会随重建漂移。
+export OCS_SERVER_NAME="ocs"
+export OCS_PUBLIC_BASE="https://ocs.dimond.top"
+export URL_HEAD="https://ocs.dimond.top"
+# 电视注册表唯一来源固定为 OCS 公网；19086 也读这里，不要改成各自的内网地址。
+export OCS_TV_PUBLIC_BASE="https://ocs.dimond.top"
+# 旧容器手工 env；重建后 control 不会重新注入，这里用默认值锁住（R32 行为）。
+export HLS_CRON_ENABLED="${HLS_CRON_ENABLED:-1}"
+export HLS_TIMEOUT_SECONDS="${HLS_TIMEOUT_SECONDS:-180}"
 # 内网地址只读宿主机任务每分钟更新的 lan_base.txt；不再写死 192.168.0.209
 LAN_BASE="$(cat "$PROJECT_DIR/lan_base.txt" 2>/dev/null | tr -d '\r\n')"
 export OCS_LOCAL_BASE="${LAN_BASE:-}"

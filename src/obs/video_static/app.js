@@ -1640,6 +1640,7 @@
          */
         async function sendCast(file, waitAck) {
             let want = 0;
+            let pushed = false;
             try {
                 const r = await fetch('/api/cast', {
                     method: 'POST',
@@ -1647,21 +1648,25 @@
                     body: JSON.stringify({ file }),
                 });
                 if (!r.ok) throw new Error('HTTP ' + r.status);
-                want = Number((await r.json()).seq) || 0;
+                const d = await r.json();
+                want = Number(d.seq) || 0;
+                // 老服务端没有 pushed 字段时按「已推送」处理；false 表示根本没送到电视。
+                pushed = d.pushed !== false;
             } catch (err) {
-                return false;
+                return { ok: false, pushed: false };
             }
-            if (!waitAck || !want) return true;
+            if (!waitAck || !want) return { ok: true, pushed };
+            if (!pushed) return { ok: false, pushed: false };
             // 大文件（几十 MB）电视要先缓冲才吐第一帧，8 秒不够，给 20 秒
             const deadline = Date.now() + 20000;
             while (Date.now() < deadline) {
                 await new Promise((res) => setTimeout(res, 700));
                 try {
                     const s = await (await fetch('/api/cast/status', { cache: 'no-store' })).json();
-                    if (Number(s.acked) >= want) return true;
+                    if (Number(s.acked) >= want) return { ok: true, pushed: true };
                 } catch (err) {}
             }
-            return false;
+            return { ok: false, pushed: true };
         }
 
         // 换视频后把新视频推过去。连翻几页只推最后停下的那个。
@@ -1676,16 +1681,17 @@
                 if (!target || target === castFile) return;
                 castBusy = true;
                 paintCastBtn();
-                const ok = await sendCast(target, true);
+                const res = await sendCast(target, true);
                 castBusy = false;
                 if (!castOn) { paintCastBtn(); return; }
-                if (ok) {
+                if (res.ok) {
                     castFile = target;
                 } else {
-                    // 电视没接住（关掉了 / 格式不支持）：退出投屏状态，别让它一直显示「已投屏」
+                    // 电视没接住（关掉了 / 格式不支持 / 没送到）：退出投屏状态，
+                    // 别让它一直显示「已投屏」。
                     castOn = false;
                     castFile = '';
-                    hintCast('电视没响应', 4000);
+                    hintCast(res.pushed ? '电视没响应' : '电视不在线', 4000);
                 }
                 paintCastBtn();
             }, 500);
@@ -1737,23 +1743,21 @@
                     await sendCast('', false);
                     return;
                 }
-                if (!tvOnline) {
-                    hintCast('电视不在线', 3000);
-                    refreshCastStatus();
-                    return;
-                }
                 const want = currentCastFile();
                 if (!want) return;
                 castBusy = true;
                 paintCastBtn();
-                const ok = await sendCast(want, true);
+                // 状态缓存可能落后（刚重建 / 电视刚换服务器）：仍然发一次 /api/cast，
+                // 由服务端强制探测；pushed=false 再提示不在线，不让状态挡住真正的投屏。
+                const res = await sendCast(want, true);
                 castBusy = false;
-                if (ok) {
+                if (res.ok) {
                     castOn = true;
                     castFile = want;
                     castSyncStart();
                 } else {
-                    hintCast('电视没响应', 4000);
+                    hintCast(res.pushed ? '电视没响应' : '电视不在线', 4000);
+                    refreshCastStatus();
                 }
                 paintCastBtn();
             });
