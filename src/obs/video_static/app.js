@@ -52,6 +52,20 @@
     const cancelBtn = document.getElementById('cancelBtn');
     const fabUpload = document.getElementById('fabUpload');
 
+    // R32: 手机长按不选文字/不弹 iOS 长按菜单（仅 /video 页面）。
+    // 只阻止 selectstart/contextmenu 默认行为，不碰 touchstart/touchend，
+    // 长按 5x + 松手切换播放/暂停的既有逻辑保持原样；主页面 / 不加载本文件。
+    (function disableLongPressSelection() {
+        const isEditable = (el) => !!(el && el.closest &&
+            el.closest('input, textarea, [contenteditable="true"]'));
+        document.addEventListener('selectstart', (e) => {
+            if (!isEditable(e.target)) e.preventDefault();
+        }, { passive: false });
+        document.addEventListener('contextmenu', (e) => {
+            if (!isEditable(e.target)) e.preventDefault();
+        });
+    })();
+
     // ---------------------------------------------------------------- state
     let videos = [];
     let activeIndex = 0;
