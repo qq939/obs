@@ -4634,7 +4634,7 @@ async def video_page(request: Request):
     else:
         html = inject + html
     html = html.replace("__OCS_URL_HEAD__", url_head)
-    return HTMLResponse(content=html)
+    return HTMLResponse(content=html, headers={"Cache-Control": "no-cache, must-revalidate"})
 
 @app.get("/video/style.css")
 async def video_css():
@@ -4653,7 +4653,8 @@ async def video_js():
     js_path = os.path.join(static_dir, "app.js")
     if os.path.exists(js_path):
         with open(js_path, "r", encoding="utf-8") as f:
-            return Response(content=f.read(), media_type="application/javascript")
+            return Response(content=f.read(), media_type="application/javascript",
+                            headers={"Cache-Control": "no-cache, must-revalidate"})
     return Response(content="Not found", status_code=404)
 
 @app.get("/video/vendor/hls.min.js")
