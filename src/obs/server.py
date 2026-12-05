@@ -5753,7 +5753,7 @@ async def videos_index_status():
 # /api/cast/current，发现 seq 变了就自己拉 /obs/<file> 播放。
 # 不走 Cast / AirPlay：两端只要能访问同一台 OCS 就行（跨网段、跨公网都可以）。
 _CAST_LOCK = threading.Lock()
-_CAST_STATE = {"seq": 0, "file": None, "at": 0.0}
+_CAST_STATE = {"seq": 0, "file": None, "at": 0.0, "source_base": None}
 _CAST_LAST_SEEN = 0.0
 # 电视真正开始播放后回执的 seq：网页只有看到 acked >= 自己发的 seq 才显示「已投屏」
 _CAST_ACK = 0
@@ -5767,6 +5767,9 @@ _TV_WS: "set" = set()
 
 def _cast_broadcast(event: dict) -> None:
     """把事件发给所有挂着的长轮询连接和 WebSocket（非阻塞）。"""
+    if isinstance(event, dict) and event.get("type") == "cast":
+        log_line("[cast] 广播 seq=%s file=%s source_base=%s"
+                 % (event.get("seq"), event.get("file"), event.get("source_base")))
     for q in list(_CAST_WAITERS):
         try:
             q.put_nowait(event)
@@ -6349,7 +6352,12 @@ async def cast_current():
     global _CAST_LAST_SEEN
     with _CAST_LOCK:
         _CAST_LAST_SEEN = time.time()
-        return JSONResponse(dict(_CAST_STATE))
+        snap = dict(_CAST_STATE)
+    if snap.get("file") and _CAST_CURRENT_LOGGED.get("seq") != snap.get("seq"):
+        _CAST_CURRENT_LOGGED["seq"] = snap.get("seq")
+        log_line("[cast] current seq=%s file=%s source_base=%s"
+                 % (snap.get("seq"), snap.get("file"), snap.get("source_base")))
+    return JSONResponse(snap)
 
 
 @app.get("/api/cast/wait")
@@ -6364,8 +6372,13 @@ async def cast_wait(timeout: float = 25.0):
         snap = dict(_CAST_STATE)
     try:
         if snap.get("file"):
+            log_line("[cast] wait 立即返回 seq=%s file=%s source_base=%s"
+                     % (snap.get("seq"), snap.get("file"), snap.get("source_base")))
             return JSONResponse(dict({"type": "cast"}, **snap))
         ev = await asyncio.wait_for(q.get(), timeout=max(1.0, min(timeout, 60.0)))
+        if isinstance(ev, dict) and ev.get("type") == "cast":
+            log_line("[cast] wait 返回 seq=%s file=%s source_base=%s"
+                     % (ev.get("seq"), ev.get("file"), ev.get("source_base")))
         return JSONResponse(ev)
     except asyncio.TimeoutError:
         return JSONResponse({"type": "idle"})
@@ -6544,6 +6557,120 @@ def _read_lan_base() -> str:
             return "http://%s:%d" % (ip, PORT)
     except Exception:
         pass
+    return ""
+
+
+# ── 投屏 source_base 推导 ──────────────────────────────────────────────────
+# source_base 是电视拉 /obs/<file> 的根地址：投屏手机/上游服务所在的那台 OCS/ODS。
+# 只接受 http(s)、只接受本机或配置/registry 内地址，避免被当成任意 SSRF 跳板。
+_CAST_BASE_ENV_KEYS = ("OCS_LOCAL_BASE", "OCS_PUBLIC_BASE", "OCS_FALLBACK_BASE",
+                       "OCS_TV_PUBLIC_BASE", "URL_HEAD")
+_CAST_CURRENT_LOGGED = {"seq": None}
+
+
+def _cast_known_hosts() -> set:
+    """配置里出现过的域名/主机：显式 source_base 只额外放行这些。"""
+    hosts = set()
+    for key in _CAST_BASE_ENV_KEYS:
+        raw = os.environ.get(key) or (url_head if key == "URL_HEAD" else "")
+        try:
+            host = (urllib_parse.urlsplit(raw).hostname or "").lower().rstrip(".")
+        except Exception:
+            host = ""
+        if host:
+            hosts.add(host)
+    return hosts
+
+
+def _cast_host_allowed(host: str) -> bool:
+    host = (host or "").lower().rstrip(".")
+    if not host:
+        return False
+    if host in _cast_known_hosts() or host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        # 非 IP 只放行内网域名；公网域名必须显式出现在配置里
+        return host.endswith(".local") or host.endswith(".lan")
+    return ip.is_private or ip.is_loopback or ip.is_link_local
+
+
+def _cast_normalize_base(raw) -> str:
+    """把 source_base 收成 scheme://host[:port]；非法/非本机地址返回空串。"""
+    if not isinstance(raw, str):
+        return ""
+    raw = raw.strip()
+    if not raw or len(raw) > 200 or any(ch in raw for ch in "\r\n\t "):
+        return ""
+    try:
+        parts = urllib_parse.urlsplit(raw)
+        host = (parts.hostname or "").lower().rstrip(".")
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https") or not host:
+        return ""
+    if parts.username or parts.password or parts.query or parts.fragment:
+        return ""
+    if parts.path not in ("", "/"):
+        return ""
+    if port is not None and not 0 < port < 65536:
+        return ""
+    if not _cast_host_allowed(host):
+        return ""
+    # 80/443 是默认端口，去掉后 202 才能稳定是 http://192.168.0.202
+    if (parts.scheme == "http" and port == 80) or (parts.scheme == "https" and port == 443):
+        port = None
+    netloc = ("[%s]" % host) if ":" in host else host
+    if port:
+        netloc = "%s:%d" % (netloc, port)
+    return "%s://%s" % (parts.scheme, netloc)
+
+
+def _cast_origin_usable(base: str) -> bool:
+    """请求 Host 是 127/容器地址时不能给电视用，继续回退 lan_base。"""
+    try:
+        host = (urllib_parse.urlsplit(base).hostname or "").lower()
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return bool(host) and host != "localhost"
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local:
+        return False
+    # Docker 默认 bridge：电视不可能通过它访问服务
+    return not (ip.is_private and str(ip).startswith("172.17."))
+
+
+def _cast_source_base(request: Request, body) -> str:
+    """显式 body.source_base 优先；否则 request origin → 本机 LAN → url_head。"""
+    explicit = (body.get("source_base") or "").strip() if isinstance(body, dict) else ""
+    if explicit:
+        base = _cast_normalize_base(explicit)
+        if base:
+            log_line("[cast] source_base=%s（body 显式）" % base)
+            return base
+        log_line("[cast] 忽略非法 source_base=%s" % explicit[:160])
+    origin = _cast_normalize_base(_request_origin(request))
+    lan = _cast_normalize_base(_read_lan_base())
+    local = _cast_normalize_base(os.environ.get("OCS_LOCAL_BASE"))
+    # 本机配置的规范地址优先于请求 origin（202 固定为 http://192.168.0.202，
+    # 不因从 127.0.0.1 / :8082 进来而变）；但只在本机 IP 没漂移时采用。
+    if local:
+        local_host = (urllib_parse.urlsplit(local).hostname or "").lower()
+        origin_host = (urllib_parse.urlsplit(origin).hostname or "").lower() if origin else ""
+        lan_host = (urllib_parse.urlsplit(lan).hostname or "").lower() if lan else ""
+        if local_host and (not lan or local_host == lan_host or local_host == origin_host):
+            log_line("[cast] source_base=%s（OCS_LOCAL_BASE）" % local)
+            return local
+    for label, base in (("request origin", origin), ("lan_base", lan),
+                        ("url_head", _cast_normalize_base(url_head))):
+        if not base:
+            continue
+        if label == "request origin" and not _cast_origin_usable(base):
+            continue
+        log_line("[cast] source_base=%s（%s）" % (base, label))
+        return base
+    log_line("[cast] source_base 推导失败（无可用本机/registry 地址）")
     return ""
 
 
@@ -6768,20 +6895,23 @@ async def cast_play(request: Request):
     except Exception:
         body = {}
     name = (body.get("file") or "").strip() if isinstance(body, dict) else ""
+    source_base = _cast_source_base(request, body)
+    log_line("[cast] 收到 cast file=%s source_base=%s" % (name or "停止", source_base or "-"))
     with _CAST_LOCK:
         prev_file = _CAST_STATE.get("file")
         _CAST_STATE["seq"] += 1
         _CAST_STATE["file"] = name or None
         _CAST_STATE["at"] = time.time()
+        _CAST_STATE["source_base"] = source_base
         state = dict(_CAST_STATE)
         state["acked"] = _CAST_ACK
-    _cast_broadcast({"type": "cast", "seq": state["seq"], "file": state["file"]})
+    _cast_broadcast({"type": "cast", "seq": state["seq"], "file": state["file"], "source_base": source_base})
     # 探到电视就直接推过去（不用等它轮询，也不要求它连的是本机）；探不到就走原来的轮询通道。
     tv = await asyncio.to_thread(_discover_tv, True)
     pushed = False
     play_base = None
     if tv and name:
-        play_base = _tv_play_base(tv)
+        play_base = source_base or _tv_play_base(tv)
         log_line("[cast] play base=%s tv=%s file=%s" % (play_base, tv.get("ip"), name))
         pushed = await asyncio.to_thread(_push_play, tv, name, state["seq"], play_base)
     elif tv:
@@ -6796,6 +6926,7 @@ async def cast_play(request: Request):
     state["pushed"] = pushed
     state["tv_ip"] = tv["ip"] if tv else None
     state["base"] = play_base
+    state["source_base"] = source_base
     log_line("[cast] " + ("停止" if not name else name) + (" → 推送 %s" % tv["ip"] if pushed else ""))
     return JSONResponse(state)
 
