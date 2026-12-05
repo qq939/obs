@@ -32,6 +32,15 @@
                     <div class="empty-state"><div class="empty-icon">🎬</div><p>还没有视频</p><p class="sub">长按空白处上传</p></div>
                 </div>
                 <div class="page-dot" id="pageDot"></div>
+                <!-- 第一页顶部：返回主页（href/文字 = 当前 origin，由 app.js 动态填）
+                     以及从设置页移入的 随播 / 自播 开关（唯一一份，设置页不再保留） -->
+                <div class="home-bar" id="homeBar">
+                    <a class="home-link" id="homeLink" href="/" title="返回主页">/</a>
+                    <div class="home-switches" id="homeSwitches">
+                        <span class="home-switch">随播<label class="switch"><input type="checkbox" id="randomSwitch" checked><i></i></label></span>
+                        <span class="home-switch">自播<label class="switch"><input type="checkbox" id="autoplaySwitch" checked><i></i></label></span>
+                    </div>
+                </div>
             </section>
 
             <!-- Page 2: settings panel (swipe LEFT to get here) -->
@@ -46,12 +55,8 @@
                     <!-- 播放列表：固定在设置页上方，竖向排列的 5 格 (uuid, t) 队列视图（前 2 + 当前 + 后 2） -->
                     <div class="playlist-strip" id="playlistStrip"></div>
                     <div class="panel-body">
-                        <!-- 数量（只显示数字）/ 随播 / 自播 放在同一行 -->
-                        <div class="setting-row setting-row-inline">
-                            <span class="inline-item"><b id="videoCount">0</b></span>
-                            <span class="inline-item">随播<label class="switch"><input type="checkbox" id="randomSwitch" checked><i></i></label></span>
-                            <span class="inline-item">自播<label class="switch"><input type="checkbox" id="autoplaySwitch" checked><i></i></label></span>
-                        </div>
+                        <!-- 数量；随播/自播已移到第一页，这里不再重复 -->
+                        <div class="setting-row"><span>数量</span><b id="videoCount">0</b></div>
                         <!-- 不展示域名；接口地址由页面当前 origin 决定 -->
                         <div class="setting-row speed-row">
                             <span>速</span>

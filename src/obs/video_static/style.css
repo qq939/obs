@@ -703,3 +703,100 @@ html, body {
     user-select: text;
     -webkit-touch-callout: default;
 }
+
+/* ---------------- 第一页顶部控件：返回主页 + 随播/自播 ----------------
+   放在 page[data-page="1"] 内、视频层之上；胶囊半透明，只占顶部左右两角，
+   中间大片区域 pointer-events:none，不挡视频区域的手势/长按/翻页。
+   开关样式独立成 .home-bar .switch（不复用 .setting-row .switch，避免被设置页布局绑死）。 */
+.home-bar {
+    position: absolute;
+    top: calc(8px + env(safe-area-inset-top, 0px));
+    left: 8px;
+    right: 8px;
+    z-index: 12;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    pointer-events: none;   /* 空白处不拦截视频手势；子元素单独打开 */
+}
+.home-link,
+.home-switches { pointer-events: auto; }
+
+.home-link {
+    min-width: 0;
+    max-width: 100%;
+    padding: 5px 9px;
+    border-radius: 999px;
+    background: rgba(0,0,0,.55);
+    border: 1px solid rgba(255,255,255,.18);
+    color: #fff;
+    font-size: 11px;
+    line-height: 1.2;
+    text-decoration: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+}
+.home-link:active { background: rgba(254,44,85,.75); }
+
+.home-switches {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+}
+.home-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 999px;
+    background: rgba(0,0,0,.55);
+    border: 1px solid rgba(255,255,255,.18);
+    color: rgba(255,255,255,.85);
+    font-size: 11px;
+    line-height: 1;
+    white-space: nowrap;
+    -webkit-tap-highlight-color: transparent;
+}
+.home-bar .switch {
+    position: relative;
+    display: inline-block;
+    width: 38px;
+    height: 22px;
+    flex-shrink: 0;
+}
+.home-bar .switch input { display: none; }
+.home-bar .switch i {
+    position: absolute;
+    inset: 0;
+    background: #48484a;
+    border-radius: 11px;
+    transition: background .2s;
+}
+.home-bar .switch i::after {
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: 3px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    transition: transform .2s;
+}
+.home-bar .switch input:checked + i { background: #fe2c55; }
+.home-bar .switch input:checked + i::after { transform: translateX(16px); }
+
+/* 小屏：地址独占一行（完整显示，不省略），开关换到下一行右侧 */
+@media (max-width: 380px) {
+    .home-bar { flex-wrap: wrap; row-gap: 6px; }
+    .home-link { font-size: 10px; padding: 4px 8px; }
+    .home-switch { font-size: 10px; padding: 3px 7px; gap: 5px; }
+    .home-switches { margin-left: auto; }
+}
