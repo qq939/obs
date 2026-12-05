@@ -6300,7 +6300,7 @@ def _reverse_ws_send(tv: dict, payload: dict, expect_ack: bool = False) -> bool:
                     if seq > 0:
                         with _CAST_LOCK:
                             global _CAST_ACK
-                            if seq > _CAST_ACK:
+                            if seq == _CAST_STATE["seq"] and seq > _CAST_ACK:
                                 _CAST_ACK = seq
                         log_line("[cast] 反向 WS ack seq=%s" % seq)
                         return True
