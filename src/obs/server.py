@@ -146,6 +146,12 @@ def get_hls_dir() -> str:
 # ============================================================================
 
 VIDEO_EXTS = {".mp4", ".webm", ".ogv", ".mov", ".m4v", ".mkv"}
+# 媒体策略：只有 MKV 走 HLS；MP4/M4V/MOV 走 faststart。
+HLS_EXTS = {".mkv"}
+
+
+def is_hls_candidate(filename: str) -> bool:
+    return os.path.splitext(filename or "")[1].lower() in HLS_EXTS
 
 # ---------------------------------------------------------------------------
 # HLS 生成配置（全局参数，使用位置见行内注释）
@@ -153,7 +159,7 @@ VIDEO_EXTS = {".mp4", ".webm", ".ogv", ".mov", ".m4v", ".mkv"}
 # HLS_GEN_VERSION: 产物版本号，写入 hls/<name>/meta.json；hls_exists 会用它与源文件 size 校验，
 #   版本号递增（或源文件被替换）会让旧产物自动失效并重新生成。
 #   使用位置：hls_exists 校验、write_hls_meta 写入
-HLS_GEN_VERSION = 4
+HLS_GEN_VERSION = 6
 # HLS_SEGMENT_BYTES: 单个 TS 分片目标大小 4MiB（GOP 对齐，实际略有浮动）
 #   使用位置：build_hls_args 的 -hls_segment_size
 HLS_SEGMENT_BYTES = 4 * 1024 * 1024
@@ -272,7 +278,10 @@ def hls_slow_timeout_snapshot() -> Dict[str, dict]:
 def hls_exists(filename: str) -> bool:
     """检查 HLS 是否为「有效且与当前源文件匹配」的产物。
     需要 index.m3u8 + meta.json，且 meta.version == HLS_GEN_VERSION、meta.size == 源文件大小；
-    源文件不存在（孤儿产物）或版本过期都视为未生成，交由定时任务重新生成。"""
+    源文件不存在（孤儿产物）或版本过期都视为未生成，交由定时任务重新生成。
+    只有 MKV 有 HLS；MP4 使用 faststart。"""
+    if not is_hls_candidate(filename):
+        return False
     d = os.path.join(get_hls_dir(), filename)
     m3u8 = os.path.join(d, "index.m3u8")
     meta_path = os.path.join(d, "meta.json")
@@ -355,36 +364,38 @@ def detect_rotation(file_path: str) -> int:
     return 0
 
 def can_remux(src_path: str, codecs: Dict[str, Optional[str]], rotation: int) -> bool:
-    """H.264(+AAC/MP3) 且未旋转的 mp4/m4v 可直接 -c copy remux，无需重编码"""
+    """H.264 且未旋转的 MKV 可只 copy 视频流，音频单独转 AAC。
+    仅 MKV 进入 HLS；MP4/M4V/MOV 走 faststart。"""
     if rotation != 0:
         return False
     if codecs.get("video") != "h264":
         return False
-    audio = codecs.get("audio")
-    if audio and audio not in ("aac", "mp3"):
-        return False
-    return os.path.splitext(src_path)[1].lower() in (".mp4", ".m4v")
+    return os.path.splitext(src_path)[1].lower() in HLS_EXTS
 
 def build_hls_args(src_path: str, codecs: Dict[str, Optional[str]], rotation: int) -> List[str]:
-    """构造 ffmpeg 参数。以 cwd=输出目录运行，使 playlist 里引用相对文件名 seg-%05d.ts，
-    从而能通过 /hls/<name>/ 正常访问。
-    旋转过的源必须重编码：ffmpeg 的自动旋转会烘焙进像素，播放器才能看到正立画面。"""
-    args = ["-y", "-i", src_path, "-map", "0:v:0"]
-    if codecs.get("audio"):
-        args += ["-map", "0:a:0"]
+    """构造 MKV HLS 参数（cwd=输出目录，playlist 使用相对分片名）。
+    显式白名单：1 路视频 + 1 路音频；字幕/附件/字体/data/chapter 全部丢弃。"""
+    args = ["-y", "-i", src_path,
+            "-sn",
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-map_metadata", "-1",
+            "-map_chapters", "-1"]
     common = [
         "-f", "hls",
-        "-hls_segment_size", str(HLS_SEGMENT_BYTES),
+        "-hls_time", "6",
         "-hls_list_size", "0",
         "-hls_playlist_type", "vod",
         "-hls_segment_filename", "seg-%05d.ts",
         "index.m3u8",
     ]
     if can_remux(src_path, codecs, rotation):
-        return args + ["-c", "copy"] + common
+        args += ["-c:v", "copy"]
+        args += ["-c:a", "aac", "-ac", "2", "-b:a", "128k"] if codecs.get("audio") else ["-an"]
+        return args + common
     args += ["-c:v", "libx264", "-preset", "medium", "-crf", "23",
              "-pix_fmt", "yuv420p", "-vf", "scale='min(1920,iw)':-2"]
-    args += ["-c:a", "aac", "-b:a", "128k"] if codecs.get("audio") else ["-an"]
+    args += ["-c:a", "aac", "-ac", "2", "-b:a", "128k"] if codecs.get("audio") else ["-an"]
     return args + common
 
 def _get_hls_lock(name: str) -> asyncio.Lock:
@@ -508,7 +519,7 @@ def _list_missing_hls() -> List[str]:
     pending: List[str] = []
     try:
         for name in sorted(os.listdir(upload_dir)):
-            if os.path.splitext(name)[1].lower() not in VIDEO_EXTS:
+            if not is_hls_candidate(name):
                 continue
             if not os.path.isfile(os.path.join(upload_dir, name)):
                 continue
@@ -821,7 +832,8 @@ def build_video_index() -> dict:
                 "duration": duration,
                 "url": f"/obs/{quote(name)}",
                 "hls": f"/hls/{quote(name)}/index.m3u8",
-                "hlsReady": hls_exists(name),
+                "hlsReady": hls_exists(name) if is_hls_candidate(name) else False,
+                "hlsVersion": HLS_GEN_VERSION if is_hls_candidate(name) else 0,
                 "_probe": prev is None or prev.get("size") != st.st_size or prev.get("mtime") != st.st_mtime,
             })
 
@@ -925,13 +937,16 @@ def list_video_files() -> List[dict]:
             continue
         old = cached.get(name)
         same = bool(old and old.get("size") == st.st_size and old.get("mtime") == st.st_mtime)
+        hls_ok = is_hls_candidate(name)
         if same:
             duration = float(old.get("duration") or 0.0)
-            # HLS 目录在 9p 挂载上逐个 exists 很慢；文件没变时复用索引里的 hlsReady
-            hls_ready = bool(old.get("hlsReady")) if "hlsReady" in old else hls_exists(name)
+            # 只有 MKV 有 HLS；版本变化时缓存必须失效。
+            hls_ready = bool(old.get("hlsReady")) if (
+                hls_ok and old.get("hlsVersion") == HLS_GEN_VERSION
+            ) else (hls_exists(name) if hls_ok else False)
         else:
             duration = None      # 新文件/改过 → 下面补探测
-            hls_ready = hls_exists(name)
+            hls_ready = hls_exists(name) if hls_ok else False
             stale = True
         videos.append({
             "name": name,
@@ -941,6 +956,7 @@ def list_video_files() -> List[dict]:
             "url": f"/obs/{quote(name)}",
             "hls": f"/hls/{quote(name)}/index.m3u8",
             "hlsReady": hls_ready,
+            "hlsVersion": HLS_GEN_VERSION if hls_ok else 0,
         })
 
     if len(cached) != len(videos):
@@ -7079,9 +7095,13 @@ async def hls_playlist(filename: str, path: str):
         raise HTTPException(status_code=404, detail="文件不存在")
 
     if path.endswith(".m3u8"):
-        return FileResponse(file_path, media_type="application/vnd.apple.mpegurl")
+        resp = FileResponse(file_path, media_type="application/vnd.apple.mpegurl")
+        resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return resp
     else:
-        return FileResponse(file_path, media_type="video/mp2t")
+        resp = FileResponse(file_path, media_type="video/mp2t")
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return resp
 
 @app.post("/compress/{filename}")
 async def compress_video(filename: str):
@@ -8045,6 +8065,11 @@ async def hls_build(request: Request):
     name = (body.get("name") or "").strip() if isinstance(body, dict) else ""
     if not name:
         return JSONResponse({"ok": False, "error": "缺 name"}, status_code=400)
+    if not is_hls_candidate(name):
+        return JSONResponse({
+            "ok": False, "ready": False,
+            "error": "只有 MKV 生成 HLS；MP4/M4V/MOV 使用 faststart 副本",
+        }, status_code=400)
     if hls_exists(name):
         return JSONResponse({"ok": True, "ready": True})
     if hls_slow_timeout_get(name):
