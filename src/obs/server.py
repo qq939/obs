@@ -6,6 +6,7 @@
 #   - 首页「文件托管」curl 上传示例、文件列表下载链接前缀、上传成功响应文本、启动日志示例
 import os
 import mimetypes
+import signal
 
 # 可用环境变量 URL_HEAD 覆盖（部署到别的机器时指向本机地址，例如 http://192.168.0.201:8080）
 url_head = os.environ.get("URL_HEAD", "https://ocs.dimond.top").rstrip("/")
@@ -156,9 +157,15 @@ HLS_GEN_VERSION = 4
 # HLS_SEGMENT_BYTES: 单个 TS 分片目标大小 4MiB（GOP 对齐，实际略有浮动）
 #   使用位置：build_hls_args 的 -hls_segment_size
 HLS_SEGMENT_BYTES = 4 * 1024 * 1024
-# HLS_TIMEOUT_SECONDS: 单个视频生成 HLS 的超时（大文件 remux 较慢）
-#   使用位置：generate_hls 的 asyncio.wait_for
-HLS_TIMEOUT_SECONDS = 600
+# HLS_TIMEOUT_SECONDS: 单个视频生成 HLS 的硬超时。R32：超过 3 分钟即判 slow_timeout，
+#   杀掉当前 ffmpeg、持久化标记，之后自动扫描永久跳过（只能手动重置）。
+#   使用位置：_do_generate_hls 的 asyncio.wait_for / hls_slow_timeout_* / 状态 API
+HLS_TIMEOUT_SECONDS = int(os.environ.get("HLS_TIMEOUT_SECONDS", "180"))
+# R32：slow_timeout 持久化文件（相对启动目录；NFS/9p 上也只写这一份小 JSON）
+HLS_SLOW_TIMEOUT_STATE_PATH = os.environ.get(
+    "HLS_SLOW_TIMEOUT_STATE", os.path.join("logs", "hls_slow_timeout.json"))
+# 全量 HLS 默认开启；页面开关仍可关闭，状态持久化到 logs/hls_cron.json
+HLS_CRON_ENABLED = os.environ.get("HLS_CRON_ENABLED", "1").lower() not in ("0", "false", "no")
 # ---------------------------------------------------------------------------
 # faststart 缓存（公网入口的 Range 起播兜底）
 # ---------------------------------------------------------------------------
@@ -171,10 +178,6 @@ HLS_TIMEOUT_SECONDS = 600
 FASTSTART_DIRNAME = os.environ.get("FASTSTART_DIRNAME", ".faststart")
 FASTSTART_EXTS = (".mp4", ".m4v", ".mov")
 FASTSTART_TIMEOUT = int(os.environ.get("FASTSTART_TIMEOUT", "1800"))
-# 每日定时任务时段（Asia/Shanghai，无夏令时）；可用环境变量覆盖
-#   使用位置：hls_cron_key / hls_cron_tick / /hls/cron
-# 默认关闭：只有用户在页面里打开「每日 HLS 分片任务」才会跑（状态存 logs/hls_cron.json）
-HLS_CRON_ENABLED = os.environ.get("HLS_CRON_ENABLED", "0").lower() not in ("0", "false", "no")
 # 运行时开关状态文件（相对启动目录，user_start.sh 会 cd 到项目根）
 HLS_CRON_STATE_PATH = os.environ.get("HLS_CRON_STATE", os.path.join("logs", "hls_cron.json"))
 HLS_CRON_HOUR = int(os.environ.get("HLS_CRON_HOUR", 4))
@@ -191,6 +194,80 @@ _hls_cron_last_key: Optional[str] = None
 #   使用位置：_get_hls_lock / generate_hls
 HLS_LOCKS: Dict[str, asyncio.Lock] = {}
 _HLS_LOCKS_GUARD = threading.Lock()
+# R32：全局只允许 1 路 ffmpeg（串行/限并发）；手动 /api/hls/build 与全量扫描共用。
+HLS_GENERATION_SEMAPHORE = asyncio.Semaphore(1)
+# slow_timeout 状态文件读写锁（只在事件循环线程里写，但状态 API 是并发的）
+_HLS_SLOW_TIMEOUT_LOCK = threading.Lock()
+# 最近一次扫描的轻量状态：/api/hls-cron 不再每次遍历整个 9p 目录（127 文件时接口会超时）
+_HLS_LAST_STATUS: Dict[str, object] = {"pending": 0, "total": 0, "updated_at": None}
+
+
+class HlsSlowTimeoutError(RuntimeError):
+    """R32：单视频转码超过 HLS_TIMEOUT_SECONDS，已标记 forever-skip。"""
+
+
+def _load_hls_slow_timeouts() -> Dict[str, dict]:
+    """读取 slow_timeout 持久化标记；坏文件/不存在都按空处理。"""
+    try:
+        with open(HLS_SLOW_TIMEOUT_STATE_PATH, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def hls_slow_timeout_get(name: str) -> Optional[dict]:
+    """某视频的 slow_timeout 标记；无标记返回 None。"""
+    with _HLS_SLOW_TIMEOUT_LOCK:
+        item = _load_hls_slow_timeouts().get(name)
+    return item if isinstance(item, dict) else None
+
+
+def hls_slow_timeout_mark(name: str, info: Optional[dict] = None) -> dict:
+    """持久化 slow_timeout 标记（原子替换，避免半截 JSON）。"""
+    payload = dict(info or {})
+    payload.update({
+        "status": "slow_timeout",
+        "name": name,
+        "marked_at": datetime.now(timezone.utc).isoformat(),
+    })
+    with _HLS_SLOW_TIMEOUT_LOCK:
+        data = _load_hls_slow_timeouts()
+        data[name] = payload
+        d = os.path.dirname(HLS_SLOW_TIMEOUT_STATE_PATH)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = f"{HLS_SLOW_TIMEOUT_STATE_PATH}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, HLS_SLOW_TIMEOUT_STATE_PATH)
+    return payload
+
+
+def hls_slow_timeout_clear(name: Optional[str] = None) -> int:
+    """手动重置：name 为空清空全部，返回清掉的条数。"""
+    with _HLS_SLOW_TIMEOUT_LOCK:
+        data = _load_hls_slow_timeouts()
+        before = len(data)
+        if name:
+            data.pop(name, None)
+        else:
+            data = {}
+        d = os.path.dirname(HLS_SLOW_TIMEOUT_STATE_PATH)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = f"{HLS_SLOW_TIMEOUT_STATE_PATH}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, HLS_SLOW_TIMEOUT_STATE_PATH)
+    return before - len(data)
+
+
+def hls_slow_timeout_snapshot() -> Dict[str, dict]:
+    """给状态 API 用的快照（按标记时间倒序）。"""
+    with _HLS_SLOW_TIMEOUT_LOCK:
+        data = _load_hls_slow_timeouts()
+    return dict(sorted(data.items(), key=lambda kv: str((kv[1] or {}).get("marked_at", "")), reverse=True))
 
 def hls_exists(filename: str) -> bool:
     """检查 HLS 是否为「有效且与当前源文件匹配」的产物。
@@ -320,12 +397,35 @@ def _get_hls_lock(name: str) -> asyncio.Lock:
         return lock
 
 async def generate_hls(name: str) -> bool:
-    """为单个视频生成 HLS（幂等 + 并发去重）。已在生成中则等待同一把锁，不重复跑 ffmpeg。"""
+    """为单个视频生成 HLS（幂等 + 并发去重 + 全局串行）。
+    R32：带 slow_timeout 标记的视频直接跳过，绝不自动重试。"""
     async with _get_hls_lock(name):
         if hls_exists(name):
             return False
-        await _do_generate_hls(name)
-        return True
+        if hls_slow_timeout_get(name):
+            log_line(f"HLS 跳过 file={name}：已标记 slow_timeout，等待手动重置")
+            return False
+        async with HLS_GENERATION_SEMAPHORE:
+            if hls_exists(name):
+                return False
+            if hls_slow_timeout_get(name):
+                return False
+            await _do_generate_hls(name)
+            return True
+
+
+async def _kill_ffmpeg_tree(proc) -> None:
+    """杀掉当前 ffmpeg 及其进程组，确保超时后不留转码进程。"""
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        with suppress(ProcessLookupError):
+            proc.kill()
+    with suppress(Exception):
+        await asyncio.wait_for(proc.wait(), timeout=5)
+
 
 async def _do_generate_hls(name: str) -> None:
     """实际执行 ffmpeg 生成：先写临时目录，成功后再原子替换到 hls/<name>/，避免半成品被读到"""
@@ -337,6 +437,7 @@ async def _do_generate_hls(name: str) -> None:
     os.makedirs(hls_root, exist_ok=True)
     tmp_dir = os.path.join(hls_root, f".tmp-{int(time.time() * 1000)}-{os.urandom(4).hex()}")
     os.makedirs(tmp_dir, exist_ok=True)
+    started = time.monotonic()
     try:
         codecs, rotation = await asyncio.gather(
             asyncio.to_thread(detect_codecs, src_path),
@@ -346,14 +447,30 @@ async def _do_generate_hls(name: str) -> None:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", *args, cwd=tmp_dir,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=HLS_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
-            with suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
-            raise RuntimeError(f"HLS 生成超时（>{HLS_TIMEOUT_SECONDS}s）")
+            elapsed = time.monotonic() - started
+            await _kill_ffmpeg_tree(proc)
+            stat = None
+            try:
+                stat = os.stat(src_path)
+            except OSError:
+                pass
+            hls_slow_timeout_mark(name, {
+                "reason": "exceeded_3_minutes",
+                "elapsed_seconds": round(elapsed, 3),
+                "timeout_seconds": HLS_TIMEOUT_SECONDS,
+                "source_size": stat.st_size if stat else None,
+                "source_mtime": stat.st_mtime if stat else None,
+            })
+            log_line(
+                f"HLS slow_timeout file={name} elapsed={elapsed:.1f}s "
+                f"limit={HLS_TIMEOUT_SECONDS}s ffmpeg=killed; 后续自动转码永久跳过"
+            )
+            raise HlsSlowTimeoutError(f"HLS 生成超时（>{HLS_TIMEOUT_SECONDS}s），已标记 slow_timeout")
         if proc.returncode != 0:
             tail = (stderr or b"").decode("utf-8", "ignore").strip().splitlines()[-3:]
             raise RuntimeError(f"ffmpeg 退出码 {proc.returncode}: {' '.join(tail)}")
@@ -383,8 +500,10 @@ async def _do_generate_hls(name: str) -> None:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
 
+
 def _list_missing_hls() -> List[str]:
-    """列出 obs/ 下所有「尚无有效 HLS」的视频名（阻塞 IO，调用方负责 offload）"""
+    """列出 obs/ 下所有「尚无有效 HLS」且未被 slow_timeout 标记的视频名。
+    R32：标记过的视频不进入队列，自动扫描/全量扫描都不会重试。"""
     upload_dir = get_upload_dir()
     pending: List[str] = []
     try:
@@ -392,6 +511,8 @@ def _list_missing_hls() -> List[str]:
             if os.path.splitext(name)[1].lower() not in VIDEO_EXTS:
                 continue
             if not os.path.isfile(os.path.join(upload_dir, name)):
+                continue
+            if hls_slow_timeout_get(name):
                 continue
             if not hls_exists(name):
                 pending.append(name)
@@ -410,25 +531,64 @@ def _count_videos() -> int:
         return 0
 
 async def sweep_missing_hls(trigger: str = "manual") -> Dict[str, object]:
-    """扫描并为缺 HLS 的视频串行生成（一次一个，避免多路 ffmpeg 抢占 CPU）。"""
+    """扫描并为缺 HLS 的视频串行生成（R32：全局 1 路 ffmpeg，slow_timeout 永久跳过）。"""
     pending = await asyncio.to_thread(_list_missing_hls)
     total = len(pending)
+    _HLS_LAST_STATUS.update({
+        "pending": total,
+        "total": await asyncio.to_thread(_count_videos),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    })
     if total == 0:
-        log_line(f"HLS 扫描[{trigger}]：无待处理视频")
-        return {"total": 0, "pending": 0, "queue": [], "done": [], "failed": []}
-    log_line(f"HLS 扫描[{trigger}]：{total} 个视频待生成（串行）")
+        log_line(f"HLS 扫描[{trigger}]：无待处理视频（slow_timeout 跳过 {len(hls_slow_timeout_snapshot())}）")
+        return {"total": 0, "pending": 0, "queue": [], "done": [], "failed": [],
+                "skipped_slow_timeout": len(hls_slow_timeout_snapshot())}
+    log_line(f"HLS 扫描[{trigger}]：{total} 个视频待生成（串行，1 路 ffmpeg）")
     done: List[str] = []
     failed: List[str] = []
+    slow: List[str] = []
     for i, name in enumerate(pending, 1):
         try:
-            await generate_hls(name)
-            done.append(name)
-            log_line(f"HLS 扫描[{trigger}] [{i}/{total}] {name}: 完成")
+            ok = await generate_hls(name)
+            if ok:
+                done.append(name)
+                log_line(f"HLS 扫描[{trigger}] [{i}/{total}] {name}: 完成")
+            else:
+                log_line(f"HLS 扫描[{trigger}] [{i}/{total}] {name}: 跳过（已存在或已标记）")
+        except HlsSlowTimeoutError as e:
+            slow.append(name)
+            failed.append(name)
+            log_line(f"HLS 扫描[{trigger}] [{i}/{total}] {name}: slow_timeout {e}")
         except Exception as e:
             failed.append(name)
             log_line(f"HLS 扫描[{trigger}] [{i}/{total}] {name}: 失败 {e}")
-    log_line(f"HLS 扫描[{trigger}] 结束：成功 {len(done)}，失败 {len(failed)}")
-    return {"total": total, "pending": total, "queue": pending, "done": done, "failed": failed}
+    log_line(f"HLS 扫描[{trigger}] 结束：成功 {len(done)}，失败 {len(failed)}，slow_timeout {len(slow)}")
+    return {"total": total, "pending": total, "queue": pending, "done": done,
+            "failed": failed, "slow_timeout": slow,
+            "skipped_slow_timeout": len(hls_slow_timeout_snapshot())}
+
+
+async def _hls_startup_sweep() -> None:
+    """R32：默认全量。启动后等 15s 再扫，避免和 Web 首屏/索引刷新抢 IO。
+    只处理 enabled 状态；所有任务仍走串行 semaphore。"""
+    await asyncio.sleep(15)
+    if not hls_cron_enabled_runtime():
+        return
+    try:
+        await sweep_missing_hls(trigger="startup")
+    except Exception as e:
+        log_line(f"HLS 启动扫描异常：{e}")
+
+
+def _kill_orphan_hls_ffmpeg() -> None:
+    """R32：服务重启不会自动带走旧 ffmpeg；启动时清掉遗留 HLS 转码，保证全局只有 1 路。"""
+    try:
+        r = subprocess.run(["pkill", "-f", r"ffmpeg .* -f hls"],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            log_line("HLS 启动清理：已终止上次进程遗留的 ffmpeg")
+    except Exception as e:
+        log_line(f"HLS 启动清理失败（继续启动）：{e}")
 
 # ---------------------------------------------------------------------------
 # 每日定时任务：每天 04:00（HLS_CRON_TZ）检查并生成缺 HLS 的视频
@@ -445,7 +605,7 @@ def _cron_tzinfo(tz_name: str):
 def hls_cron_enabled_runtime() -> bool:
     """运行时开关：优先读状态文件；文件不存在时用环境变量（默认关闭）。"""
     try:
-        with open(HLS_CRON_STATE_PATH, "r", encoding="utf-8") as f:
+        with open(HLS_CRON_STATE_PATH, "r", encoding="utf-8-sig") as f:
             return bool(json.load(f).get("enabled"))
     except Exception:
         return HLS_CRON_ENABLED
@@ -849,7 +1009,11 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         log_line("[servers] 启动公网注册线程失败：%s" % exc)
     # 启动每日 04:00 的 HLS 检查任务（每天检查缺 HLS 的视频并生成分片）
-    cron_task = asyncio.create_task(_hls_cron_loop()) if HLS_CRON_ENABLED else None
+    # R32：HLS 全量默认开启。定时循环始终启动，运行时开关关闭时它只是空转（30s/次），
+    # 这样首页开关无需重启服务即可生效；启动后再做一次全量补扫（串行）。
+    _kill_orphan_hls_ffmpeg()
+    cron_task = asyncio.create_task(_hls_cron_loop())
+    startup_hls_task = asyncio.create_task(_hls_startup_sweep()) if hls_cron_enabled_runtime() else None
     # 视频全量索引：与 HLS 开关无关，每天必刷
     index_task = asyncio.create_task(_video_index_loop())
     # 磁力下载：libtorrent 跑在进程内（不再依赖外部 aria2 守护进程）
@@ -866,7 +1030,7 @@ async def lifespan(app: FastAPI):
     yield
     _stop_dlna_receiver()
     # Shutdown：取消定时任务
-    for t in (cron_task, index_task):
+    for t in (cron_task, startup_hls_task, index_task):
         if t is not None:
             t.cancel()
             with suppress(asyncio.CancelledError):
@@ -3045,7 +3209,7 @@ async def homepage(request: Request, sort: str = Query("time")):
                 border:1px solid #ddd;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.10);cursor:pointer;
                 font-size:13px;line-height:20px;text-align:center;user-select:none}
             #settings-fab:hover{background:#f5f5f5}
-            #settings-panel{position:absolute;top:calc(100% + 6px);right:0;z-index:9999;width:290px;background:#fff;
+            #settings-panel{position:absolute;top:calc(100% + 6px);right:0;z-index:9999;width:320px;background:#fff;
                 border:1px solid #e2e2e2;border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.16);padding:14px 16px;
                 font-size:14px;color:#333}
             #settings-panel[hidden]{display:none}
@@ -3055,6 +3219,12 @@ async def homepage(request: Request, sort: str = Query("time")):
             #settings-panel .sp-row small{color:#999;font-size:12px}
             #settings-panel input[type=checkbox]{width:18px;height:18px;margin-top:2px;cursor:pointer}
             #settings-panel .sp-status{margin-top:10px;font-size:12px;color:#888}
+            #settings-panel .sp-actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+            #settings-panel .sp-actions button{padding:6px 10px;border:1px solid #d0d0d0;border-radius:6px;
+                background:#fff;color:#333;cursor:pointer;font-size:12px}
+            #settings-panel .sp-actions button:hover{background:#f5f5f5}
+            #settings-panel .sp-actions button.primary{background:#4A90D9;border-color:#4A90D9;color:#fff}
+            #settings-panel .sp-actions button.danger{color:#b42318;border-color:#f1b5b0}
         </style>
         <script>
         // 按钮标记在公告板里（页面靠后），所以等 DOM 就绪再初始化
@@ -3063,6 +3233,8 @@ async def homepage(request: Request, sort: str = Query("time")):
             const panel = document.getElementById('settings-panel');
             const toggle = document.getElementById('hlsCronToggle');
             const status = document.getElementById('hlsCronStatus');
+            const hlsAllBtn = document.getElementById('hlsAllBtn');
+            const hlsResetBtn = document.getElementById('hlsResetBtn');
             if (!fab || !panel || !toggle) return;
 
             fab.addEventListener('click', (e) => {
@@ -3193,10 +3365,11 @@ async def homepage(request: Request, sort: str = Query("time")):
 
             function render(d) {
                 toggle.checked = !!d.enabled;
-                const when = ('0' + d.hour).slice(-2) + ':' + ('0' + d.minute).slice(-2);
-                status.textContent = d.enabled
-                    ? ('已开启 · 每天 ' + when + '（' + d.tz + '）')
-                    : '已关闭（默认）';
+                const slow = d.slow_timeout_count || 0;
+                const pending = d.pending || 0;
+                status.textContent = (d.enabled ? '已开启' : '已关闭')
+                    + ' · 3 分钟超时 · 待转码 ' + pending + ' · slow_timeout ' + slow;
+                status.title = slow ? ('已跳过：' + Object.keys(d.slow_timeouts || {}).join(String.fromCharCode(10))) : '';
             }
 
             async function load() {
@@ -3217,6 +3390,35 @@ async def homepage(request: Request, sort: str = Query("time")):
                     const d = await r.json();
                     render(d);
                 } catch (e) { status.textContent = '保存失败：' + e.message; }
+            });
+
+            if (hlsAllBtn) hlsAllBtn.addEventListener('click', async () => {
+                status.textContent = '已提交全量转码，后台串行执行…';
+                try {
+                    await fetch('/api/hls-cron', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ enabled: true })
+                    });
+                    const r = await fetch('/hls/generate-all', { method: 'POST' });
+                    const d = await r.json();
+                    status.textContent = '已排队 ' + (d.pending || 0) + ' 个 · slow_timeout '
+                        + (d.slow_timeout_count || 0) + '（1 路 ffmpeg 串行）';
+                } catch (e) { status.textContent = '提交失败：' + e.message; }
+            });
+
+            if (hlsResetBtn) hlsResetBtn.addEventListener('click', async () => {
+                if (!confirm('清空全部 slow_timeout 标记？清空后这些视频会再次进入自动转码。')) return;
+                status.textContent = '重置中…';
+                try {
+                    const r = await fetch('/api/hls/slow-timeout/reset', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({})
+                    });
+                    const d = await r.json();
+                    status.textContent = '已重置 ' + (d.removed || 0) + ' 个标记';
+                } catch (e) { status.textContent = '重置失败：' + e.message; }
             });
 
             load();
@@ -3259,9 +3461,13 @@ async def homepage(request: Request, sort: str = Query("time")):
                 <div id="settings-panel" hidden>
                     <div class="sp-title">设置</div>
                     <label class="sp-row">
-                        <span>每日 HLS 分片任务<br><small>每天 04:00 检查并为缺失的视频生成 HLS 分片</small></span>
+                        <span>HLS 全量转码<br><small>默认开启；缺失分片串行生成。单视频超过 3 分钟标记 slow_timeout，杀 ffmpeg 并永久跳过，需手动重置。</small></span>
                         <input type="checkbox" id="hlsCronToggle">
                     </label>
+                    <div class="sp-actions">
+                        <button type="button" id="hlsAllBtn" class="primary">立即全量转码</button>
+                        <button type="button" id="hlsResetBtn" class="danger">重置超时标记</button>
+                    </div>
                     <div class="sp-status" id="hlsCronStatus">读取中…</div>
                     <!-- 下载进度：磁力（含 .torrent 直链）和直链文件都在这里看 -->
                     <div id="dl-section" hidden>
@@ -6680,18 +6886,24 @@ async def hls_generate_all(dry_run: bool = Query(False)):
     注意：本路由必须在 /hls/{filename}/{path} 之前声明。"""
     pending = await asyncio.to_thread(_list_missing_hls)
     total = await asyncio.to_thread(_count_videos)
+    slow_count = len(hls_slow_timeout_snapshot())
+    _HLS_LAST_STATUS.update({"pending": len(pending), "total": total,
+                             "updated_at": datetime.now(timezone.utc).isoformat()})
     if not pending:
-        log_line(f"HLS 扫描[manual]：无待处理视频（共 {total} 个视频）")
+        log_line(f"HLS 扫描[manual]：无待处理视频（共 {total} 个视频，slow_timeout {slow_count}）")
         return JSONResponse({"total": total, "pending": 0, "queue": [],
-                             "done": [], "failed": [], "started": False})
+                             "done": [], "failed": [], "slow_timeout_count": slow_count,
+                             "started": False})
     if dry_run:
         log_line(f"HLS 扫描[manual][dry-run]：{len(pending)} 个视频待生成（未启动）")
         return JSONResponse({"total": total, "pending": len(pending),
-                             "queue": pending, "started": False})
+                             "queue": pending, "slow_timeout_count": slow_count, "started": False})
+    # R32「一键全开」：手动全量扫描同时把总开关落到开启状态
+    set_hls_cron_enabled(True)
     asyncio.create_task(sweep_missing_hls(trigger="manual"))
-    log_line(f"HLS 扫描[manual]：已排队 {len(pending)} 个视频（串行生成）")
+    log_line(f"HLS 扫描[manual]：已排队 {len(pending)} 个视频（串行 1 路 ffmpeg）")
     return JSONResponse({"total": total, "pending": len(pending),
-                         "queue": pending, "started": True})
+                         "queue": pending, "slow_timeout_count": slow_count, "started": True})
 
 @app.get("/hls/cron")
 async def hls_cron_status():
@@ -7686,28 +7898,56 @@ async def hls_build(request: Request):
         return JSONResponse({"ok": False, "error": "缺 name"}, status_code=400)
     if hls_exists(name):
         return JSONResponse({"ok": True, "ready": True})
+    if hls_slow_timeout_get(name):
+        return JSONResponse({
+            "ok": False, "ready": False, "slow_timeout": True,
+            "error": "该视频已标记 slow_timeout，自动转码永久跳过；请先手动重置标记",
+        }, status_code=409)
     ok = await generate_hls(name)
     return JSONResponse({"ok": bool(ok), "ready": bool(ok)})
 
 
 @app.get("/api/hls-cron")
 async def get_hls_cron():
-    """查询每日 HLS 分片任务的开关状态（默认关闭）。"""
+    """查询 HLS 全量转码开关、3 分钟超时配置与 slow_timeout 列表。"""
+    slow = await asyncio.to_thread(hls_slow_timeout_snapshot)
+    # 只读最近一次扫描缓存：避免每次打开设置面板都遍历 9p 上 100+ 文件导致接口超时
+    last = dict(_HLS_LAST_STATUS)
     return {"enabled": hls_cron_enabled_runtime(), "hour": HLS_CRON_HOUR,
-            "minute": HLS_CRON_MINUTE, "tz": HLS_CRON_TZ}
+            "minute": HLS_CRON_MINUTE, "tz": HLS_CRON_TZ,
+            "timeout_seconds": HLS_TIMEOUT_SECONDS,
+            "serial": True, "pending": last.get("pending", 0),
+            "total": last.get("total", 0), "last_scan_at": last.get("updated_at"),
+            "slow_timeout_count": len(slow), "slow_timeouts": slow}
 
 @app.post("/api/hls-cron")
 async def post_hls_cron(request: Request):
-    """打开/关闭每日 HLS 分片任务（持久化，重启后仍生效）。"""
+    """打开/关闭 HLS 全量转码（持久化，重启后仍生效）。"""
     try:
         body = await request.json()
     except Exception:
         body = {}
     enabled = bool(body.get("enabled"))
     set_hls_cron_enabled(enabled)
-    log_line(f"HLS 定时任务开关 -> {'开启' if enabled else '关闭'}")
+    log_line(f"HLS 全量转码开关 -> {'开启' if enabled else '关闭'}")
+    if enabled:
+        asyncio.create_task(sweep_missing_hls(trigger="enable"))
     return {"enabled": enabled, "hour": HLS_CRON_HOUR,
-            "minute": HLS_CRON_MINUTE, "tz": HLS_CRON_TZ}
+            "minute": HLS_CRON_MINUTE, "tz": HLS_CRON_TZ,
+            "timeout_seconds": HLS_TIMEOUT_SECONDS}
+
+
+@app.post("/api/hls/slow-timeout/reset")
+async def post_hls_slow_timeout_reset(request: Request):
+    """手动重置 slow_timeout 标记；body.name 为空则清空全部。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    name = (body.get("name") or "").strip() if isinstance(body, dict) else ""
+    removed = await asyncio.to_thread(hls_slow_timeout_clear, name or None)
+    log_line(f"HLS slow_timeout 手动重置 name={name or '*'} removed={removed}")
+    return {"ok": True, "removed": removed, "remaining": len(hls_slow_timeout_snapshot())}
 
 # 启动服务器
 if __name__ == "__main__":
