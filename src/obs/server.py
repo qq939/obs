@@ -6266,6 +6266,51 @@ def _tv_play_base(tv: dict) -> str:
     return url_head
 
 
+def _reverse_ws_send(tv: dict, payload: dict, expect_ack: bool = False) -> bool:
+    """TV 主动连 OCS 失败时，由服务端反向连 TV:18099/ws。
+
+    不复用 HTTP /play：这是真正的 WebSocket 控制通道，TV 端由 TvHttpServer
+    接受 upgrade，收到 cast/ctl/stop 后走同一套 CastPoller/PlayerActivity。
+    """
+    try:
+        from websockets.sync.client import connect
+    except Exception:
+        return False
+    uri = "ws://%s:%d/ws" % (tv["ip"], int(tv["port"]))
+    try:
+        with connect(uri, open_timeout=2.5, close_timeout=1.0, proxy=None,
+                     max_size=1024 * 1024) as ws:
+            ws.send(json.dumps(payload, ensure_ascii=False))
+            if not expect_ack:
+                return True
+            deadline = time.time() + 4.0
+            while time.time() < deadline:
+                try:
+                    raw = ws.recv(timeout=max(0.2, deadline - time.time()))
+                except Exception:
+                    break
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                if isinstance(msg, dict) and msg.get("type") == "ack":
+                    try:
+                        seq = int(msg.get("seq") or 0)
+                    except (TypeError, ValueError):
+                        seq = 0
+                    if seq > 0:
+                        with _CAST_LOCK:
+                            global _CAST_ACK
+                            if seq == _CAST_STATE["seq"] and seq > _CAST_ACK:
+                                _CAST_ACK = seq
+                        log_line("[cast] 反向 WS ack seq=%s" % seq)
+                        return True
+            return False
+    except Exception as e:
+        log_line("[cast] 反向 WS 失败 tv=%s:%s error=%s" % (tv.get("ip"), tv.get("port"), e))
+        return False
+
+
 def _push_play(tv: dict, name: str, seq: int, base: str) -> bool:
     """把播放指令直接 POST 到电视的常驻端口。
 
@@ -6924,21 +6969,41 @@ async def cast_play(request: Request):
     # 探到电视就直接推过去（不用等它轮询，也不要求它连的是本机）；探不到就走原来的轮询通道。
     tv = await asyncio.to_thread(_discover_tv, True)
     pushed = False
+    reverse_ws = False
     play_base = None
     if tv and name:
         play_base = source_base or _tv_play_base(tv)
         log_line("[cast] play base=%s tv=%s file=%s" % (play_base, tv.get("ip"), name))
-        pushed = await asyncio.to_thread(_push_play, tv, name, state["seq"], play_base)
+        # TV 主动 WS 没连上时，先由服务端反向 WS 发控制；不要用 HTTP /play 冒充。
+        if not _TV_WS:
+            reverse_ws = await asyncio.to_thread(
+                _reverse_ws_send, tv,
+                {"type": "cast", "seq": state["seq"], "file": name,
+                 "source_base": play_base, "epoch": _CAST_EPOCH,
+                 "pos": 0, "paused": False, "rate": 1},
+                True,
+            )
+        if not reverse_ws:
+            pushed = await asyncio.to_thread(_push_play, tv, name, state["seq"], play_base)
     elif tv:
         # 空 file 是停止投屏：必须把 stop 推到电视，不能只改服务端状态。
-        pushed = await asyncio.to_thread(_push_stop, tv)
+        if not _TV_WS:
+            reverse_ws = await asyncio.to_thread(
+                _reverse_ws_send, tv,
+                {"type": "stop", "seq": state["seq"], "file": "",
+                 "source_base": source_base, "epoch": _CAST_EPOCH},
+                False,
+            )
+        if not reverse_ws:
+            pushed = await asyncio.to_thread(_push_stop, tv)
         if pushed and prev_file:
             threading.Thread(target=_stop_retry, args=(tv, state["seq"], prev_file),
                              name="cast-stop-retry", daemon=True).start()
-    if pushed:
-        # push 成功就是一次最近成功接触：即使后面 probe 偶发失败，ctl/status 也有 tv 可用。
+    if pushed or reverse_ws:
+        # push/反向 WS 成功就是一次最近成功接触：即使后面 probe 偶发失败，ctl/status 也有 tv 可用。
         _remember_tv(tv)
     state["pushed"] = pushed
+    state["reverse_ws"] = reverse_ws
     state["tv_ip"] = tv["ip"] if tv else None
     state["base"] = play_base
     state["source_base"] = source_base
@@ -6991,7 +7056,15 @@ async def cast_ctl(request: Request):
     _kick_tv_probe()
     if not tv:
         return JSONResponse({"ok": False, "error": "no tv"}, status_code=503)
-    ok = await asyncio.to_thread(_push_ctl, tv, pos, paused, rate)
+    if not _TV_WS:
+        ok = await asyncio.to_thread(
+            _reverse_ws_send, tv,
+            {"type": "ctl", "pos": pos, "paused": paused, "rate": rate,
+             "epoch": _CAST_EPOCH},
+            False,
+        )
+    else:
+        ok = await asyncio.to_thread(_push_ctl, tv, pos, paused, rate)
     return JSONResponse({"ok": ok, "tv_ip": tv["ip"]})
 
 
