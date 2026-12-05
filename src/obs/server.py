@@ -6629,7 +6629,8 @@ def _cast_origin_usable(base: str) -> bool:
 
 def _cast_source_base(request: Request, body) -> str:
     """显式 body.source_base 优先；否则 request origin → 本机 LAN → url_head。"""
-    explicit = (body.get("source_base") or "").strip() if isinstance(body, dict) else ""
+    raw_source = body.get("source_base") if isinstance(body, dict) else ""
+    explicit = raw_source.strip() if isinstance(raw_source, str) else ""
     if explicit:
         base = _cast_normalize_base(explicit)
         if base:
