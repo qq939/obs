@@ -1329,7 +1329,7 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
         if (target.closest('.speed-btn') || target.closest('.cancel-btn') ||
             target.closest('.modal') || target.closest('.side-panel') ||
             target.closest('.v-delete') || target.closest('.v-compress') ||
-            target.closest('.switch') || target.closest('.upload-opt')) return;
+            target.closest('.switch') || target.closest('.home-bar') || target.closest('.upload-opt')) return;
 
         if (currentPage !== 1) { setPage(1); return; }
 
@@ -2425,6 +2425,18 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
     // Settings switches
     randomSwitch.addEventListener('change', () => { random = randomSwitch.checked; loadFeed(); });
     autoplaySwitch.addEventListener('change', () => { autoplay = autoplaySwitch.checked; if (autoplay && !playing) { playing = true; updatePlayback(); } });
+
+    // 第一页「返回主页」：href 和链接文字都取当前页面的 origin（含结尾 /），
+    // 不写死 IP/域名、不读配置；局域网 / 公网 / 端口都自动跟随当前访问地址。
+    (function initHomeLink() {
+        const a = document.getElementById('homeLink');
+        if (!a) return;
+        const origin = location.origin || (location.protocol + '//' + location.host);
+        if (!origin || origin === 'null') return;
+        const base = origin.replace(/\/+$/, '') + '/';
+        a.setAttribute('href', base);
+        a.textContent = base;
+    })();
 
     // ---------------------------------------------------------------- init
     pagesEl.style.setProperty('--page', 1);
