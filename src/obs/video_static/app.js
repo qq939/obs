@@ -87,6 +87,8 @@
     let castOn = false;
     let castFile = '';
     let castBusy = false;
+    let castPending = false;
+    let castAbort = false;
     let castFollowTimer = 0;
     let castHint = '';
     let castHintUntil = 0;
@@ -1660,6 +1662,7 @@
             // 大文件（几十 MB）电视要先缓冲才吐第一帧，8 秒不够，给 20 秒
             const deadline = Date.now() + 20000;
             while (Date.now() < deadline) {
+                if (castAbort) return { ok: false, pushed: true };
                 await new Promise((res) => setTimeout(res, 700));
                 try {
                     const s = await (await fetch('/api/cast/status', { cache: 'no-store' })).json();
@@ -1732,9 +1735,13 @@
         if (castTvBtn) {
             castTvBtn.addEventListener('click', async (e) => {
                 e.stopPropagation();
-                if (castBusy) return;
-                if (castOn) {
-                    // 再点一下 = 停止投屏（电视退出播放器），会话结束
+                const castLabel = castTvBtn.textContent.trim();
+                if (castOn || castBusy || castLabel === '已投屏' || castLabel === '投屏中…') {
+                    // 只要按钮已经进入投屏态（包括 ack 等待中），再点就必须发停止；
+                    // 不能因为 castBusy 或 ack 超时把停止吞掉。
+                    castAbort = true;
+                    castPending = false;
+                    castBusy = false;
                     castOn = false;
                     castFile = '';
                     clearTimeout(castFollowTimer);
@@ -1746,17 +1753,28 @@
                 const want = currentCastFile();
                 if (!want) return;
                 castBusy = true;
+                castPending = true;
+                castAbort = false;
                 paintCastBtn();
                 // 状态缓存可能落后（刚重建 / 电视刚换服务器）：仍然发一次 /api/cast，
                 // 由服务端强制探测；pushed=false 再提示不在线，不让状态挡住真正的投屏。
                 const res = await sendCast(want, true);
                 castBusy = false;
-                if (res.ok) {
+                castPending = false;
+                if (castAbort) {
+                    castAbort = false;
+                    paintCastBtn();
+                    return;
+                }
+                if (res.ok || res.pushed) {
+                    // pushed=true 表示电视已收到 /play；即使 20 秒内没等到 ack，
+                    // 也进入“已投屏”状态，否则同一按钮再点只会重复开始，永远发不出停止。
                     castOn = true;
                     castFile = want;
                     castSyncStart();
+                    if (!res.ok) hintCast('已发送，等待电视', 3000);
                 } else {
-                    hintCast(res.pushed ? '电视没响应' : '电视不在线', 4000);
+                    hintCast('电视不在线', 4000);
                     refreshCastStatus();
                 }
                 paintCastBtn();
