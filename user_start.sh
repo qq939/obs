@@ -40,21 +40,43 @@ if [ ! -f src/obs/server.py ]; then
 fi
 
 log "启动: python3 src/obs/server.py (PORT=$PORT UPLOAD_DIR=obs HLS_DIR=obs_shards LOG_DIR=logs)"
-# 优先使用项目挂载的静态 ffmpeg/ffprobe（bin/），使 HLS 转码与视频时长探测可用。
-# FFMPEG_DIR / FFMPEG_BIN / FFPROBE_BIN 均可由环境覆盖；PATH 前置保持幂等。
+# 优先使用挂载的静态 ffmpeg/ffprobe。注意：本文件位于 obs_ref/，
+# obs_ref/bin 不存在；二进制在 wrapper 根（$PROJECT_DIR/bin）。
+# 只接受挂载目录内的可执行文件；配置失效时回退到 wrapper 根 bin/。
 FFMPEG_DIR="${FFMPEG_DIR:-$PROJECT_DIR/bin}"
 FFMPEG_BIN="${FFMPEG_BIN:-$FFMPEG_DIR/ffmpeg}"
 FFPROBE_BIN="${FFPROBE_BIN:-$FFMPEG_DIR/ffprobe}"
-if [ -x "$FFMPEG_BIN" ] && [ -x "$FFPROBE_BIN" ]; then
-    case ":$PATH:" in
-        *":$FFMPEG_DIR:"*) ;;
-        *) export PATH="$FFMPEG_DIR:$PATH" ;;
-    esac
-    export FFMPEG_BIN FFPROBE_BIN
-    log "已启用挂载 ffmpeg: $FFMPEG_BIN (ffprobe: $FFPROBE_BIN)"
-else
-    log "[WARN] 未找到可执行 ffmpeg/ffprobe: $FFMPEG_BIN / $FFPROBE_BIN"
+if [ ! -x "$FFMPEG_BIN" ] || [ ! -x "$FFPROBE_BIN" ]; then
+    FFMPEG_DIR="$PROJECT_DIR/bin"
+    FFMPEG_BIN="$FFMPEG_DIR/ffmpeg"
+    FFPROBE_BIN="$FFMPEG_DIR/ffprobe"
+    log "[WARN] 配置的 ffmpeg/ffprobe 不可执行，回退到 wrapper 根目录: $FFMPEG_DIR"
 fi
+if [ ! -x "$FFMPEG_BIN" ] || [ ! -x "$FFPROBE_BIN" ]; then
+    log "[ERROR] 未找到可执行 ffmpeg/ffprobe: $FFMPEG_BIN / $FFPROBE_BIN"
+    exit 1
+fi
+FFMPEG_DIR="$(dirname "$FFMPEG_BIN")"
+if [ "$(dirname "$FFPROBE_BIN")" != "$FFMPEG_DIR" ]; then
+    log "[ERROR] ffmpeg/ffprobe 必须在同一挂载目录: $FFMPEG_BIN / $FFPROBE_BIN"
+    exit 1
+fi
+for pair in "ffmpeg:$FFMPEG_BIN" "ffprobe:$FFPROBE_BIN"; do
+    name="${pair%%:*}"
+    path="${pair#*:}"
+    real="$(readlink -f "$path" 2>/dev/null || true)"
+    case "$real" in
+        "$PROJECT_DIR"/*) ;;
+        *) log "[ERROR] $name 不在挂载目录 $PROJECT_DIR 内: $path -> ${real:-<unresolved>}"; exit 1 ;;
+    esac
+    "$path" -version >/dev/null 2>&1 || { log "[ERROR] $name 无法运行: $path"; exit 1; }
+done
+case ":$PATH:" in
+    *":$FFMPEG_DIR:"*) ;;
+    *) export PATH="$FFMPEG_DIR:$PATH" ;;
+esac
+export FFMPEG_BIN FFPROBE_BIN
+log "已启用挂载 ffmpeg: $FFMPEG_BIN (ffprobe: $FFPROBE_BIN)"
 # 幂等安装依赖（重建容器后不依赖镜像层里的 pip 包）
 python3 -m pip install -q --break-system-packages -r requirements.txt >> logs/pip_boot.log 2>&1 || true
 PORT="$PORT" UPLOAD_DIR="obs" HLS_DIR="obs_shards" LOG_DIR="logs" \
