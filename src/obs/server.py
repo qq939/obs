@@ -5739,6 +5739,7 @@ async def videos_index_status():
 _CAST_LOCK = threading.Lock()
 _CAST_EPOCH = uuid.uuid4().hex[:12]
 _CAST_STATE = {"seq": 0, "file": None, "at": 0.0, "source_base": None, "epoch": _CAST_EPOCH}
+_CAST_LAST_CTL = {"pos": -1.0, "paused": None, "rate": -1.0}
 _CAST_LAST_SEEN = 0.0
 # 电视真正开始播放后回执的 seq：网页只有看到 acked >= 自己发的 seq 才显示「已投屏」
 _CAST_ACK = 0
@@ -6363,9 +6364,9 @@ async def cast_current():
 
 
 @app.get("/api/cast/wait")
-async def cast_wait(timeout: float = 25.0):
+async def cast_wait(timeout: float = 25.0, since: int = -1):
     """电视端长轮询：挂住连接，直到有投屏指令/进度更新或超时。
-    返回 {"type":"cast"|"ctl"|"idle", ...}；idle 表示超时，电视立刻再挂一次即可。"""
+    since 是电视已处理的 seq；只有更新的当前投屏才立即返回，避免 WS+轮询并行空转。"""
     global _CAST_LAST_SEEN
     q = asyncio.Queue()
     _CAST_WAITERS.add(q)
@@ -6373,7 +6374,7 @@ async def cast_wait(timeout: float = 25.0):
         _CAST_LAST_SEEN = time.time()
         snap = dict(_CAST_STATE)
     try:
-        if snap.get("file"):
+        if snap.get("file") and int(snap.get("seq") or 0) > int(since):
             log_line("[cast] wait 立即返回 seq=%s file=%s source_base=%s"
                      % (snap.get("seq"), snap.get("file"), snap.get("source_base")))
             return JSONResponse(dict({"type": "cast"}, **snap))
@@ -6912,6 +6913,7 @@ async def cast_play(request: Request):
         _CAST_STATE["file"] = name or None
         _CAST_STATE["at"] = time.time()
         _CAST_STATE["source_base"] = source_base
+        _CAST_LAST_CTL.update({"pos": -1.0, "paused": None, "rate": -1.0})
         state = dict(_CAST_STATE)
         state["acked"] = _CAST_ACK
     _cast_broadcast({"type": "cast", "seq": state["seq"], "file": state["file"], "source_base": source_base, "epoch": _CAST_EPOCH})
@@ -6966,12 +6968,17 @@ async def cast_ctl(request: Request):
     # 所以把手机上报的 pos/paused/rate 一并记进 _CAST_STATE，随 cast/current 下发。
 
     with _CAST_LOCK:
-
+        last = dict(_CAST_LAST_CTL)
+        duplicate = (last.get("paused") == paused
+                     and abs(rate - float(last.get("rate") if last.get("rate") is not None else -1)) < 0.05
+                     and abs(pos - float(last.get("pos") if last.get("pos") is not None else -1)) < 0.75)
         _CAST_STATE["pos"] = pos
-
         _CAST_STATE["paused"] = paused
-
         _CAST_STATE["rate"] = rate
+        if not duplicate:
+            _CAST_LAST_CTL.update({"pos": pos, "paused": paused, "rate": rate})
+    if duplicate:
+        return JSONResponse({"ok": True, "skipped": True, "reason": "unchanged"})
     _cast_broadcast({"type": "ctl", "pos": pos, "paused": paused, "rate": rate, "epoch": _CAST_EPOCH})
     # 非阻塞：本次探测有效就用它；过期后回退最近成功 probe/push 的电视，
     # 不能因为一次探测失败就 503（push 刚成功时电视明明可用）。
