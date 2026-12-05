@@ -82,6 +82,8 @@
     let currentAbort = null;
     let longPressTimer = null;
     let longPressMoved = false;
+    let longPressToggle = false;   // 长按已经切换过播放/暂停：松手时 handleTap 不再重复切换
+    let lastTouchTs = 0;           // 最近一次 touch 时间：用于过滤浏览器补发的兼容 mouse 事件
     // 投屏会话：打开后一直有效，翻到下一个视频会自动把新视频推给电视（castFollow）。
     // castFile 记录电视上正在播的那个，避免同一集重复推。
     let castOn = false;
@@ -1123,7 +1125,8 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
     const EDGE_ZONE = 60;
     const CLOSE_THRESHOLD = 80;
     const VELOCITY_THRESHOLD = 0.5; // px/ms：快速轻扫豁免横向阈值
-    const LONG_PRESS_MS = 800;
+    const LONG_PRESS_MS = 500;         // 长按播放区域 500ms：切换播放/暂停
+    const SYNTH_MOUSE_GUARD_MS = 700;  // touch 之后浏览器补发的兼容 mouse 事件忽略窗口
     const PAGE_COUNT = 3;
 
     let swipeStartX = 0, swipeStartY = 0, swipeMoved = false;
@@ -1275,6 +1278,11 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
     }
 
     // Treat tap on a side-panel page as "go back to main"
+    // 播放区域手势规则（只在视频区域生效，控件由上面的 return 直接放过）：
+    //   - 单击：立即切换一次播放/暂停（不等待、不做双击判定）
+    //   - 长按（LONG_PRESS_MS）：由 touchstart / mousedown 里的定时器切换，
+    //     松手触发 handleTap 时由 longPressToggle 拦住，不再切换第二次
+    //   - 移动（超过 beginDrag 起步距离）：只算拖动/翻页，松手不切换播放/暂停
     function handleTap(e) {
         const target = e.target;
         if (!target || !target.closest) return;
@@ -1285,29 +1293,37 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
 
         if (currentPage !== 1) { setPage(1); return; }
 
-        // 第 1 页（视频）：点击/长按 = 播放/暂停。上下翻页交由 swipe 手势接管。
-        // （长按视频期间已被 beginFastSpeed 接管为 5x 倍速，松手后由 endFastSpeed 恢复；
-        //   长按空白处不再触发上传弹窗，避免误触。）
+        // 长按已经切换过播放状态：松手不再重复切换。
+        if (longPressToggle) {
+            longPressToggle = false;
+            return;
+        }
         if (longPressTimer && !longPressMoved) {
             clearTimeout(longPressTimer);
             longPressTimer = null;
         }
+
+        // 手指已经产生横向拖动（swipeMoved，>DRAG_START）：松手不算单击，不切换播放/暂停
+        if (swipeMoved) return;
+
+        // 单击：立即切换播放/暂停，不挂定时器、不延迟
         togglePlayPause();
     }
 
     // ---- Touch ----
-    // 长按视频=5倍速；长按空白=settings/feed 空白处=上传。区分方法：起点是否在 videoContainer 内
+    // 手势只对视频播放区域生效（isOnVideo：videoContainer / .video-item / #mainFeed / video）。
+    // 设置侧栏（速度、投屏、进度条）、浮层压缩/删除、上传弹窗等控件由 isOnVideo 的排除列表
+    // 和 handleTap 的前置判断放过，不拦截它们自己的点击；页面横滑/竖滑仍由 touchmove 的
+    // axisLock 处理，手指移动超过 8px 会取消长按定时器。长按播放区域 = 切换播放/暂停。
     function isOnVideo(clientX, clientY) {
         if (currentPage !== 1) return false;
         const el = document.elementFromPoint(clientX, clientY);
-        return !!(el && el.closest && el.closest('#videoContainer'));
+        if (!el || !el.closest) return false;
+        // .video-item / #mainFeed 是实际可点击的视频区域；控件和侧栏不算。
+        if (el.closest('.side-panel, .modal, .video-overlay-btns, .v-delete, .v-compress, .speed-btn, .cancel-btn, .upload-opt, .switch')) return false;
+        return !!(el.closest('#videoContainer, .video-item, #mainFeed, .feed, video'));
     }
-    let fastSpeed = false;  // 长按 5 倍速期间为 true
-    function beginFastSpeed() {
-        if (fastSpeed) return;
-        fastSpeed = true;
-        video.playbackRate = 5;
-    }
+    let fastSpeed = false;  // 历史：长按 5 倍速期间为 true（长按已改为切换播放/暂停，保留以兼容测试）
     function endFastSpeed() {
         if (!fastSpeed) return;
         fastSpeed = false;
@@ -1316,6 +1332,7 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
 
     viewport.addEventListener('touchstart', (e) => {
         const t = e.touches[0];
+        lastTouchTs = Date.now();
         swipeStartX = t.clientX; swipeStartY = t.clientY;
         swipeStartTime = Date.now(); swipeMoved = false;
         verticalMoved = false;
@@ -1324,15 +1341,16 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
         vertBaseTop = feeds[1].scrollTop;
         cancelVertAnim();
         longPressMoved = false;
+        longPressToggle = false;
         const onVideo = isOnVideo(t.clientX, t.clientY);
         longPressTimer = setTimeout(() => {
             longPressTimer = null;
             longPressMoved = true;
             if (onVideo) {
-                // 长按视频 → 5 倍速（播放/暂停仍由松手时的 handleTap 处理）
-                beginFastSpeed();
+                // 长按播放区域 500ms：切换播放/暂停；松手时 handleTap 不再重复切换
+                longPressToggle = true;
+                togglePlayPause();
             }
-            // 长按空白处：什么都不做（之前会触发上传弹窗，现已移除）
         }, LONG_PRESS_MS);
 
         // Edge hints
@@ -1366,6 +1384,7 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
     }, { passive: true });
 
     viewport.addEventListener('touchend', (e) => {
+        lastTouchTs = Date.now();
         if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
         endFastSpeed();  // 松手恢复 1x 倍速（或用户设置的 playbackSpeed）
         const t = e.changedTouches[0];
@@ -1380,13 +1399,19 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
     }, { passive: true });
 
     viewport.addEventListener('touchcancel', () => {
+        lastTouchTs = Date.now();
         if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
+        longPressToggle = false;
         endFastSpeed();
     }, { passive: true });
 
     // ---- Mouse ----
     let mouseDown = false;
     viewport.addEventListener('mousedown', (e) => {
+        // 触摸之后浏览器会补发一组兼容 mouse 事件（mousedown/mouseup）；如果照单全收，
+        // 同一个手势会被 touch + mouse 各处理一次 → 单击被切换两次（净效果=没切）。
+        // 只忽略紧跟 touch 的那一组，桌面鼠标（lastTouchTs 为 0 或已过去很久）不受影响。
+        if (Date.now() - lastTouchTs < SYNTH_MOUSE_GUARD_MS) return;
         mouseDown = true;
         swipeStartX = e.clientX; swipeStartY = e.clientY;
         swipeStartTime = Date.now(); swipeMoved = false;
@@ -1395,14 +1420,16 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
         vertStartY = e.clientY;
         vertBaseTop = feeds[1].scrollTop;
         cancelVertAnim();
+        longPressToggle = false;
         const onVideo = isOnVideo(e.clientX, e.clientY);
         longPressTimer = setTimeout(() => {
             longPressTimer = null;
+            longPressMoved = true;
             if (onVideo) {
-                // 长按视频 → 5 倍速（松手后由 endFastSpeed 恢复，播放/暂停由 mouseup->handleTap 处理）
-                beginFastSpeed();
+                // 长按播放区域 500ms：切换播放/暂停；mouseup 不再重复切换
+                longPressToggle = true;
+                togglePlayPause();
             }
-            // 长按空白处：什么都不做（之前会触发上传弹窗，现已移除）
         }, LONG_PRESS_MS);
     });
     viewport.addEventListener('mousemove', (e) => {
@@ -1423,6 +1450,8 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
         }
     });
     viewport.addEventListener('mouseup', (e) => {
+        // 与 mousedown 同一套过滤：紧跟 touch 的兼容 mouse 事件整组丢弃
+        if (Date.now() - lastTouchTs < SYNTH_MOUSE_GUARD_MS) return;
         if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
         endFastSpeed();
         if (!mouseDown) return;
