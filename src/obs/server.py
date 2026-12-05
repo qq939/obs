@@ -1124,18 +1124,24 @@ async def websocket_endpoint(websocket: WebSocket):
 
 @app.api_route("/api/net", methods=["GET", "HEAD"])
 async def api_net():
-    """返回本机在 OCS 公网服务注册表里的内网地址，供 OCS App 服务列表刷新。
+    """返回本机当前内网地址，供 OCS App 服务列表刷新。
 
-    只读公网 /api/servers（缓存 60 秒）；查询失败就用本机最近一次上报值，
+    宿主机任务写 lan_base.txt 后立即以文件为准（每次请求都重读，不缓存旧 IP）；
+    文件缺失时才回源公网 /api/servers，再退回本机最近一次上报值。
     不读固定 IP、不扫网段。
     """
     name = _server_name()
-    servers = await asyncio.to_thread(_fetch_public_servers)
-    me = next((s for s in servers if s.get("name") == name), None)
-    if me is None:
-        me = next((s for s in servers if s.get("public_base") == _server_public_base()), None)
-    rec = me or (dict(_SERVER_SELF) if _SERVER_SELF.get("name") == name else _server_identity())
-    lan_base = str(rec.get("lan_base") or "").strip()
+    lan_base = _read_lan_base()
+    source = "local_file"
+    rec = {}
+    if not lan_base:
+        servers = await asyncio.to_thread(_fetch_public_servers)
+        me = next((s for s in servers if s.get("name") == name), None)
+        if me is None:
+            me = next((s for s in servers if s.get("public_base") == _server_public_base()), None)
+        rec = me or (dict(_SERVER_SELF) if _SERVER_SELF.get("name") == name else _server_identity())
+        lan_base = str(rec.get("lan_base") or "").strip()
+        source = "public_registry" if me else "self_announce"
     parsed = urllib_parse.urlparse(lan_base)
     return JSONResponse({
         "ok": bool(lan_base),
@@ -1145,7 +1151,7 @@ async def api_net():
         "port": parsed.port or (443 if parsed.scheme == "https" else 80),
         "public_base": rec.get("public_base") or _server_public_base(),
         "version": rec.get("version") or _SERVER_VERSION,
-        "source": "public_registry" if me else "self_announce",
+        "source": source,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     })
 
@@ -6314,6 +6320,7 @@ _SERVER_VERSION = os.environ.get("OCS_SERVER_VERSION") or "1.0"
 _SERVER_TTL = 900.0
 _SERVER_CACHE_TTL = 60.0
 _SERVER_ANNOUNCE_INTERVAL = 300.0
+_SERVER_ANNOUNCE_POLL = 10.0
 _SERVER_CACHE = {"at": 0.0, "servers": [], "error": None}
 _SERVER_CACHE_LOCK = threading.Lock()
 _SERVER_CACHE_LAST = {"key": None}
@@ -6441,18 +6448,33 @@ def _announce_server_once() -> bool:
 
 
 def _start_server_announcer() -> None:
-    """启动后台线程：立即上报一次，之后每 5 分钟一次；不阻塞请求。"""
+    """启动后台线程：立即上报一次，之后每 5 分钟一次；lan_base 一变立即补报。
+
+    只轮询宿主机写的 lan_base.txt，不扫网段；失败 60 秒后重试。
+    """
     if _SERVER_ANNOUNCE_STARTED["done"]:
         return
     _SERVER_ANNOUNCE_STARTED["done"] = True
 
     def _loop():
+        last_lan = None
+        last_ok_at = 0.0
+        retry_at = 0.0
         while True:
             try:
-                _announce_server_once()
+                now = time.time()
+                lan = _read_lan_base()
+                if now >= retry_at and (lan != last_lan or now - last_ok_at >= _SERVER_ANNOUNCE_INTERVAL):
+                    if _announce_server_once():
+                        last_lan = lan
+                        last_ok_at = time.time()
+                        retry_at = 0.0
+                    else:
+                        retry_at = time.time() + 60.0
             except Exception as exc:
                 log_line("[servers] 上报线程异常：%s" % exc)
-            time.sleep(_SERVER_ANNOUNCE_INTERVAL)
+                retry_at = time.time() + 60.0
+            time.sleep(_SERVER_ANNOUNCE_POLL)
 
     threading.Thread(target=_loop, name="server-registry-announce", daemon=True).start()
 
