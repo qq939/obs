@@ -146,8 +146,11 @@ def get_hls_dir() -> str:
 # ============================================================================
 
 VIDEO_EXTS = {".mp4", ".webm", ".ogv", ".mov", ".m4v", ".mkv"}
-# 媒体策略：只有 MKV 走 HLS；MP4/M4V/MOV 走 faststart。
+# 媒体策略：只有 MKV 走 HLS；MP4/M4V/MOV 走 faststart 副本。
 HLS_EXTS = {".mkv"}
+FASTSTART_EXTS = (".mp4", ".m4v", ".mov")
+FASTSTART_DIRNAME = os.environ.get("FASTSTART_DIRNAME", ".faststart")
+FASTSTART_TIMEOUT = int(os.environ.get("FASTSTART_TIMEOUT", "1800"))
 
 
 def is_hls_candidate(filename: str) -> bool:
@@ -157,9 +160,13 @@ def is_hls_candidate(filename: str) -> bool:
 # HLS 生成配置（全局参数，使用位置见行内注释）
 # ---------------------------------------------------------------------------
 # HLS_GEN_VERSION: 产物版本号，写入 hls/<name>/meta.json；hls_exists 会用它与源文件 size 校验，
-#   版本号递增（或源文件被替换）会让旧产物自动失效并重新生成。
+#   版本号递增（或源文件被替换）会让旧产物自动失效并按需重新生成。
+#   R36: 7——分片 3s；旧产物不批量重压，只在播放/构建时重建。
 #   使用位置：hls_exists 校验、write_hls_meta 写入
-HLS_GEN_VERSION = 6
+HLS_GEN_VERSION = 7
+# HLS_VERSION_MARK: 记录上次生成时的版本；版本变化时跳过启动全量扫描。
+HLS_VERSION_MARK = os.environ.get(
+    "HLS_VERSION_MARK", os.path.join("logs", "hls_gen_version.json"))
 # HLS_SEGMENT_BYTES: 单个 TS 分片目标大小 4MiB（GOP 对齐，实际略有浮动）
 #   使用位置：build_hls_args 的 -hls_segment_size
 HLS_SEGMENT_BYTES = 4 * 1024 * 1024
@@ -172,18 +179,6 @@ HLS_SLOW_TIMEOUT_STATE_PATH = os.environ.get(
     "HLS_SLOW_TIMEOUT_STATE", os.path.join("logs", "hls_slow_timeout.json"))
 # 全量 HLS 默认开启；页面开关仍可关闭，状态持久化到 logs/hls_cron.json
 HLS_CRON_ENABLED = os.environ.get("HLS_CRON_ENABLED", "1").lower() not in ("0", "false", "no")
-# ---------------------------------------------------------------------------
-# faststart 缓存（公网入口的 Range 起播兜底）
-# ---------------------------------------------------------------------------
-# 背景：手机视频多为 moov 在文件末尾的普通 MP4。公网入口对「起点>0」的 Range
-#   要按字节偏移线性等待，浏览器为了拿 moov 必须先取文件尾部，于是停在 readyState=0。
-#   这里用 ffmpeg -c copy 生成 moov 前置副本，/obs 优先返回副本；原文件不动，
-#   副本缺失/源文件 size+mtime 变化时回退原文件并后台重建。
-#   FASTSTART_DIRNAME: 缓存目录名（位于 UPLOAD_DIR 下，点开头不会出现在列表里）
-#   FASTSTART_TIMEOUT: 单个文件 remux 超时（-c copy，只受磁盘 IO 限制）
-FASTSTART_DIRNAME = os.environ.get("FASTSTART_DIRNAME", ".faststart")
-FASTSTART_EXTS = (".mp4", ".m4v", ".mov")
-FASTSTART_TIMEOUT = int(os.environ.get("FASTSTART_TIMEOUT", "1800"))
 # 运行时开关状态文件（相对启动目录，user_start.sh 会 cd 到项目根）
 HLS_CRON_STATE_PATH = os.environ.get("HLS_CRON_STATE", os.path.join("logs", "hls_cron.json"))
 HLS_CRON_HOUR = int(os.environ.get("HLS_CRON_HOUR", 4))
@@ -279,7 +274,7 @@ def hls_exists(filename: str) -> bool:
     """检查 HLS 是否为「有效且与当前源文件匹配」的产物。
     需要 index.m3u8 + meta.json，且 meta.version == HLS_GEN_VERSION、meta.size == 源文件大小；
     源文件不存在（孤儿产物）或版本过期都视为未生成，交由定时任务重新生成。
-    只有 MKV 有 HLS；MP4 使用 faststart。"""
+    只有 MKV 有 HLS；MP4/M4V/MOV 使用 faststart，不允许 HLS 产物。"""
     if not is_hls_candidate(filename):
         return False
     d = os.path.join(get_hls_dir(), filename)
@@ -298,6 +293,14 @@ def hls_exists(filename: str) -> bool:
         return meta.get("size") == os.path.getsize(src)
     except Exception:
         return False
+
+def hls_product_dir(filename: str) -> bool:
+    """已存在 HLS 目录（含 index.m3u8）：旧版本也保留，按需重建，不进入全量队列。"""
+    if not is_hls_candidate(filename):
+        return False
+    d = os.path.join(get_hls_dir(), filename)
+    return os.path.isdir(d) and os.path.isfile(os.path.join(d, "index.m3u8"))
+
 
 def hls_duration_sync(name: str) -> float:
     """从 HLS index.m3u8 求和 EXTINF 获取时长"""
@@ -374,7 +377,7 @@ def can_remux(src_path: str, codecs: Dict[str, Optional[str]], rotation: int) ->
 
 def build_hls_args(src_path: str, codecs: Dict[str, Optional[str]], rotation: int) -> List[str]:
     """构造 MKV HLS 参数（cwd=输出目录，playlist 使用相对分片名）。
-    显式白名单：1 路视频 + 1 路音频；字幕/附件/字体/data/chapter 全部丢弃。"""
+    显式白名单：1 路视频 + 1 路音频；内嵌字幕/附件/字体/data/chapter 全部丢弃。"""
     args = ["-y", "-i", src_path,
             "-sn",
             "-map", "0:v:0",
@@ -383,7 +386,7 @@ def build_hls_args(src_path: str, codecs: Dict[str, Optional[str]], rotation: in
             "-map_chapters", "-1"]
     common = [
         "-f", "hls",
-        "-hls_time", "6",
+        "-hls_time", "3",
         "-hls_list_size", "0",
         "-hls_playlist_type", "vod",
         "-hls_segment_filename", "seg-%05d.ts",
@@ -417,6 +420,7 @@ async def generate_hls(name: str) -> bool:
             log_line(f"HLS 跳过 file={name}：已标记 slow_timeout，等待手动重置")
             return False
         async with HLS_GENERATION_SEMAPHORE:
+            # 等锁/等并发槽期间可能已被别的请求生成，或刚刚被标记
             if hls_exists(name):
                 return False
             if hls_slow_timeout_get(name):
@@ -513,8 +517,8 @@ async def _do_generate_hls(name: str) -> None:
 
 
 def _list_missing_hls() -> List[str]:
-    """列出 obs/ 下所有「尚无有效 HLS」且未被 slow_timeout 标记的视频名。
-    R32：标记过的视频不进入队列，自动扫描/全量扫描都不会重试。"""
+    """列出需要批量补 HLS 的视频：只含「完全没有产物」的。
+    旧版本/源文件变化的产物保留在原地，等播放/构建时按需重建，避免一次全量压满 CPU。"""
     upload_dir = get_upload_dir()
     pending: List[str] = []
     try:
@@ -524,6 +528,8 @@ def _list_missing_hls() -> List[str]:
             if not os.path.isfile(os.path.join(upload_dir, name)):
                 continue
             if hls_slow_timeout_get(name):
+                continue
+            if hls_product_dir(name):
                 continue
             if not hls_exists(name):
                 pending.append(name)
@@ -580,15 +586,40 @@ async def sweep_missing_hls(trigger: str = "manual") -> Dict[str, object]:
 
 
 async def _hls_startup_sweep() -> None:
-    """R32：默认全量。启动后等 15s 再扫，避免和 Web 首屏/索引刷新抢 IO。
-    只处理 enabled 状态；所有任务仍走串行 semaphore。"""
+    """启动扫描：新视频补 HLS；HLS_GEN_VERSION 刚变化时跳过全量，旧产物按需重建。"""
     await asyncio.sleep(15)
     if not hls_cron_enabled_runtime():
+        return
+    if _hls_version_mark_changed():
+        log_line("HLS 版本升级：旧产物按需重建，跳过启动全量扫描")
         return
     try:
         await sweep_missing_hls(trigger="startup")
     except Exception as e:
         log_line(f"HLS 启动扫描异常：{e}")
+
+
+def _hls_version_mark_changed() -> bool:
+    """HLS_GEN_VERSION 是否刚变过：变过就跳过启动全量扫描，旧产物按需重建。"""
+    cur = str(HLS_GEN_VERSION)
+    prev = None
+    try:
+        with open(HLS_VERSION_MARK, "r", encoding="utf-8-sig") as f:
+            prev = str(json.load(f).get("version"))
+    except Exception:
+        prev = None
+    try:
+        d = os.path.dirname(HLS_VERSION_MARK)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = HLS_VERSION_MARK + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": cur,
+                       "updated_at": datetime.now(timezone.utc).isoformat()}, f)
+        os.replace(tmp, HLS_VERSION_MARK)
+    except Exception:
+        pass
+    return prev is not None and prev != cur
 
 
 def _kill_orphan_hls_ffmpeg() -> None:
@@ -1014,12 +1045,11 @@ async def lifespan(app: FastAPI):
     os.makedirs(get_hls_dir(), exist_ok=True)
     # 启动日志落盘（供主机 logs/server.log 查看）
     log_line(f"OBS web app running on port {PORT} (obs dir: {app.state.upload_dir}, logs dir: {LOG_DIR})")
-    # 电视注册表：重启后先从磁盘恢复，避免等下一次公网刷新造成离线空窗
+    # 电视注册表：重启后先从磁盘恢复，避免等电视下一次 5 分钟心跳造成离线空窗
     try:
         _ensure_tv_registry_loaded()
     except Exception as exc:
         log_line("[cast] 启动加载电视注册表失败：%s" % exc)
-    # 服务端地址注册：启动时立即上报一次，之后每 5 分钟一次
     try:
         _start_server_announcer()
     except Exception as exc:
@@ -1055,7 +1085,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-# 跨域：页面可能从 ocs.dimond.top 加载，却把上传/接口请求发往 http://localhost:19082（或反之）。
+# 跨域：上传/接口只走当前页面 origin；保留 CORS 配置兼容旧客户端。
 # 不放开 CORS，分片上传的预检（PUT + X-Chunk-SHA256）会被浏览器拦截。
 app.add_middleware(
     CORSMiddleware,
@@ -1149,6 +1179,40 @@ async def websocket_endpoint(websocket: WebSocket):
     except Exception as e:
         print(f"WebSocket Handler Error: {e}", flush=True)
         manager.disconnect(websocket)
+
+@app.api_route("/api/net", methods=["GET", "HEAD"])
+async def api_net():
+    """返回本机当前内网地址，供 OCS App 服务列表刷新。
+
+    宿主机任务写 lan_base.txt 后立即以文件为准（每次请求都重读，不缓存旧 IP）；
+    文件缺失时才回源公网 /api/servers，再退回本机最近一次上报值。
+    不读固定 IP、不扫网段。
+    """
+    name = _server_name()
+    lan_base = _read_lan_base()
+    source = "local_file"
+    rec = {}
+    if not lan_base:
+        servers = await asyncio.to_thread(_fetch_public_servers)
+        me = next((s for s in servers if s.get("name") == name), None)
+        if me is None:
+            me = next((s for s in servers if s.get("public_base") == _server_public_base()), None)
+        rec = me or (dict(_SERVER_SELF) if _SERVER_SELF.get("name") == name else _server_identity())
+        lan_base = str(rec.get("lan_base") or "").strip()
+        source = "public_registry" if me else "self_announce"
+    parsed = urllib_parse.urlparse(lan_base)
+    return JSONResponse({
+        "ok": bool(lan_base),
+        "name": name,
+        "lan_base": lan_base,
+        "host": parsed.hostname or "",
+        "port": parsed.port or (443 if parsed.scheme == "https" else 80),
+        "public_base": rec.get("public_base") or _server_public_base(),
+        "version": rec.get("version") or _SERVER_VERSION,
+        "source": source,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+
 
 @app.get("/api/env-check")
 async def env_check():
@@ -1693,7 +1757,7 @@ async def homepage(request: Request, sort: str = Query("time")):
             }
 
             // 单文件直传（≤10MB）：整段上传 + 整段校验（X-File-SHA256，服务端校验后才落账）
-            // 且先试 http://localhost:19082，不可达再回退 https://ocs.dimond.top
+            // 只走当前页面 origin；folderId 非空时走文件夹暂存接口
             // folderId 非空时走文件夹暂存接口，URL 使用相对路径（保留目录层级）
             async function uploadOneFileDirect(file, onProgress, folderId) {
                 const base = await obsBase();
@@ -2333,7 +2397,7 @@ async def homepage(request: Request, sort: str = Query("time")):
                 if (hintEl) {
                     if (!secureCtx) {
                         hintEl.textContent = '当前页面不是安全上下文（需 https 或 localhost），无法直接选择文件夹。'
-                            + '请改用 https://ocs.dimond.top 访问，或把多个文件夹一次拖到页面。';
+                            + '请改用 https 访问，或把多个文件夹一次拖到页面。';
                     } else {
                         let hintText = '浏览器目录选择器一次只能选一个文件夹（Web 标准限制），可用以下方式多选：';
                         if (canSplit) hintText += '在下方勾选该文件夹内的多个子文件夹分别打包；';
@@ -5511,7 +5575,6 @@ def get_faststart_dir() -> str:
 
 
 def _faststart_rel(src_path: str) -> Optional[str]:
-    """源文件相对 UPLOAD_DIR 的路径；不在上传目录内返回 None。"""
     try:
         rel = os.path.relpath(src_path, get_upload_dir())
     except ValueError:
@@ -5522,7 +5585,6 @@ def _faststart_rel(src_path: str) -> Optional[str]:
 
 
 def faststart_cache_path(src_path: str) -> Optional[str]:
-    """返回校验通过的 faststart 副本路径；没有/源文件变化返回 None（调用方回退原文件）。"""
     if os.path.splitext(src_path)[1].lower() not in FASTSTART_EXTS:
         return None
     rel = _faststart_rel(src_path)
@@ -5538,7 +5600,6 @@ def faststart_cache_path(src_path: str) -> Optional[str]:
         st = os.stat(src_path)
         if int(meta.get("size") or -1) != st.st_size:
             return None
-        # 允许 3 位小数的 mtime 序列化误差，但不允许源文件实际变化
         if abs(float(meta.get("mtime") or 0.0) - st.st_mtime) > 0.01:
             return None
         return dst
@@ -5547,12 +5608,11 @@ def faststart_cache_path(src_path: str) -> Optional[str]:
 
 
 _FASTSTART_BUILD_LOCK = threading.Lock()
-_FASTSTART_BUILDING: "set[str]" = set()
+_FASTSTART_BUILDING = set()
 _FASTSTART_BUILDING_LOCK = threading.Lock()
 
 
 def build_faststart_cache(src_path: str) -> dict:
-    """生成 moov 前置副本（-c copy，不覆盖原文件）；返回 {ok, name, path|error}。"""
     name = os.path.basename(src_path)
     ext = os.path.splitext(src_path)[1].lower()
     if ext not in FASTSTART_EXTS:
@@ -5570,7 +5630,6 @@ def build_faststart_cache(src_path: str) -> dict:
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", src_path,
            "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmp]
     try:
-        # 同一进程只跑一个 remux，避免大文件并发读把磁盘打满，也避免共用临时文件名
         with _FASTSTART_BUILD_LOCK:
             st_before = os.stat(src_path)
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=FASTSTART_TIMEOUT)
@@ -5600,7 +5659,8 @@ def build_faststart_cache(src_path: str) -> dict:
 
 
 def _kick_faststart_build(src_path: str) -> bool:
-    """缺缓存时丢后台 remux，不阻塞当前 /obs 请求；同一文件只排队一次。"""
+    if os.path.splitext(src_path)[1].lower() not in FASTSTART_EXTS:
+        return False
     rel = _faststart_rel(src_path)
     if not rel:
         return False
@@ -5625,10 +5685,6 @@ def _kick_faststart_build(src_path: str) -> bool:
 
 @app.post("/api/video/faststart")
 async def api_video_faststart(request: Request):
-    """生成 faststart 缓存副本：body {"name": "x.mp4"} 或 {"all": true}。
-
-    串行处理（-c copy 只吃 IO），已存在且校验通过的直接跳过，可重复调用。
-    """
     try:
         body = await request.json()
     except Exception:
@@ -5636,7 +5692,8 @@ async def api_video_faststart(request: Request):
     if not isinstance(body, dict):
         body = {}
     if body.get("all"):
-        names = [v.get("name") for v in await asyncio.to_thread(list_video_files)]
+        names = [v.get("name") for v in await asyncio.to_thread(list_video_files)
+                 if v.get("name")]
     else:
         names = [str(body.get("name") or "").strip()]
     results = []
@@ -5665,9 +5722,7 @@ async def obs_file(filename: str, request: Request):
     if not os.path.isfile(file_path):
         raise HTTPException(status_code=404, detail="File not found")
 
-    # 优先返回 moov 前置的 faststart 副本：公网入口对非 0 偏移 Range 很慢，
-    # 原文件（moov 在尾部）会让浏览器/电视一直卡在 0:00。副本缺失时回退原文件，
-    # 并丢后台 remux；下一次请求即可命中副本。
+    # MP4/M4V/MOV 优先返回 moov 前置的 faststart 副本；缺失时回退原文件并后台生成。
     served_path = faststart_cache_path(file_path)
     cache_state = "hit"
     if not served_path:
@@ -5743,6 +5798,139 @@ _CAST_LAST_CTL = {"pos": -1.0, "paused": None, "rate": -1.0}
 _CAST_LAST_SEEN = 0.0
 # 电视真正开始播放后回执的 seq：网页只有看到 acked >= 自己发的 seq 才显示「已投屏」
 _CAST_ACK = 0
+
+# ── R36 快速切换事务 ──────────────────────────────────────────────────────
+# 手机连续点 A/B/C 时前端只会发最后一次；服务端同样只认当前 seq/epoch：
+#   - 切换中 /api/cast/ctl 只记最后目标 pos，不回放中间态；
+#   - 电视 ack（新视频 ready）后补一次最后 seek；
+#   - 旧 seq/epoch 的 ctl/ack 直接丢弃，不改当前状态。
+_CAST_SWITCH = {"seq": 0, "active": False, "ready": False,
+                "pending": None, "at": 0.0}
+_CAST_SWITCH_TTL = 30.0
+
+
+def _cast_switch_begin(seq: int) -> None:
+    with _CAST_LOCK:
+        _CAST_SWITCH.update({"seq": int(seq), "active": True, "ready": False,
+                             "pending": None, "at": time.time()})
+
+
+def _cast_switch_abort() -> None:
+    with _CAST_LOCK:
+        _CAST_SWITCH.update({"seq": 0, "active": False, "ready": False,
+                             "pending": None, "at": 0.0})
+
+
+def _cast_switch_active() -> int:
+    """当前正在切换的 seq；0 表示不在切换。超过 TTL 自动结束，避免电视不 ack 时永久卡住 ctl。"""
+    with _CAST_LOCK:
+        sw = dict(_CAST_SWITCH)
+    if not sw.get("active"):
+        return 0
+    if time.time() - float(sw.get("at") or 0.0) > _CAST_SWITCH_TTL:
+        _cast_switch_abort()
+        return 0
+    return int(sw.get("seq") or 0)
+
+
+def _cast_switch_queue(pos: float, paused: bool, rate: float) -> bool:
+    """切换中收到 ctl：只保留最后一个目标，不回推中间态。"""
+    with _CAST_LOCK:
+        if not _CAST_SWITCH.get("active"):
+            return False
+        _CAST_SWITCH["pending"] = {"pos": pos, "paused": paused, "rate": rate}
+        _CAST_SWITCH["at"] = time.time()
+    return True
+
+
+def _cast_switch_ready(seq: int):
+    """新视频 ready：返回待补发的最后一个 ctl（没有则 None），并结束切换相位。"""
+    with _CAST_LOCK:
+        if not _CAST_SWITCH.get("active") or int(_CAST_SWITCH.get("seq") or 0) != int(seq):
+            return None
+        if time.time() - float(_CAST_SWITCH.get("at") or 0.0) > _CAST_SWITCH_TTL:
+            _CAST_SWITCH.update({"seq": 0, "active": False, "ready": False, "pending": None})
+            return None
+        pending = _CAST_SWITCH.get("pending")
+        _CAST_SWITCH.update({"active": False, "ready": True, "pending": None})
+        return dict(pending) if isinstance(pending, dict) else None
+
+
+def _cast_current_tv():
+    """取当前电视（各实例实现不同：19082/19086 用 _tv_cache_view，202/18118 用 _cached_tv）。"""
+    view = globals().get("_tv_cache_view")
+    if view is not None:
+        try:
+            fresh, last, _age = view()
+            if fresh or last:
+                return fresh or last
+        except Exception:
+            pass
+    cached = globals().get("_cached_tv")
+    if cached is not None:
+        try:
+            tv = cached()
+            if tv:
+                return tv
+        except Exception:
+            pass
+    discover = globals().get("_discover_tv")
+    if discover is not None:
+        try:
+            return discover(False)
+        except Exception:
+            pass
+    return None
+
+
+def _cast_stop_tv(tv: dict) -> bool:
+    """停掉电视上的旧视频：优先复用本进程已有的 _push_stop；没有就自己 POST /stop。"""
+    if not tv or not tv.get("ip"):
+        return False
+    fn = globals().get("_push_stop")
+    if fn is not None:
+        try:
+            return bool(fn(tv))
+        except Exception:
+            return False
+    try:
+        req = urllib_request.Request(
+            "http://%s:%d/stop" % (tv["ip"], int(tv.get("port") or _TV_PORT_DEFAULT)),
+            data=b"", method="POST")
+        with urllib_request.urlopen(req, timeout=2.5) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+async def _cast_switch_flush(seq: int) -> None:
+    """电视 ready 后补一次最后 seek（只补一个目标，不发中间态）。"""
+    pending = _cast_switch_ready(seq)
+    if not pending:
+        return
+    try:
+        pos = float(pending.get("pos") or 0)
+    except (TypeError, ValueError):
+        pos = 0.0
+    paused = bool(pending.get("paused"))
+    try:
+        rate = float(pending.get("rate") if pending.get("rate") is not None else 1)
+    except (TypeError, ValueError):
+        rate = 1.0
+    evt = {"type": "ctl", "pos": pos, "paused": paused, "rate": rate,
+           "seq": int(seq), "epoch": _CAST_EPOCH}
+    if "_cast_broadcast" in globals():
+        _cast_broadcast(evt)
+    tv = _cast_current_tv()
+    if not tv:
+        log_line("[cast] 切换 ready seq=%s 无电视，跳过补 seek" % seq)
+        return
+    ok = False
+    if "_reverse_ws_send" in globals() and not globals().get("_TV_WS"):
+        ok = await asyncio.to_thread(_reverse_ws_send, tv, evt, False)
+    if not ok:
+        ok = await asyncio.to_thread(_push_ctl, tv, pos, paused, rate)
+    log_line("[cast] 切换 ready seq=%s 补发最后 ctl pos=%.2f ok=%s" % (seq, pos, ok))
 
 # 电视端长轮询：电视只发一个 /api/cast/wait 请求挂着，服务器有变化立刻回。
 # 比每 3 秒轮询省流量、也比服务器主动推更可靠（8.x 在 NAT 后面，服务器推不进去）。
@@ -6092,6 +6280,30 @@ def _split_host(host: str):
     return host, _TV_PORT_DEFAULT
 
 
+def _forward_ocs(path: str, payload: Optional[dict] = None) -> Optional[dict]:
+    """非 OCS 主实例把投屏/进度指令转发到公网 OCS；OCS 自己绝不转发（防递归）。
+
+    18118 在 bridge 网络里探不到电视、也没有电视拨号进来的 WS 时，必须把 cast
+    交给 OCS 公网实例（OCS 再 push 给电视）；19086 直推失败时同样适用。
+    """
+    if _server_name() == "ocs":
+        return None
+    url = _TV_PUBLIC_BASE + path
+    data = None
+    method = "GET"
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        method = "POST"
+    req = urllib_request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib_request.urlopen(req, timeout=8.0) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception as exc:
+        log_line("[cast] 转发 OCS %s 失败：%s" % (path, exc))
+        return None
+
+
 def _tv_candidates(include_public: bool = True) -> list:
     """候选电视地址，去重后按优先级排：本地报到 → 最近成功 → 公网注册表。
 
@@ -6258,7 +6470,11 @@ def _same_lan(ip: str, base: str) -> bool:
 
 
 def _tv_play_base(tv: dict) -> str:
-    """电视拉流用的 base：同网段强制 LAN，跨网段才回退公网。"""
+    """电视拉流用的 base：同网段强制 LAN，跨网段才回退公网。
+
+    公网入口对「起点>0」的 Range 按偏移线性等待，moov 在尾部的 MP4 会被拖到
+    几十秒才出第一帧；电视和 OCS 在同一内网时没有理由绕公网。
+    """
     lan = _read_lan_base()
     ip = str((tv or {}).get("ip") or "")
     if lan and ip and _same_lan(ip, lan):
@@ -6411,7 +6627,11 @@ async def cast_current():
 @app.get("/api/cast/wait")
 async def cast_wait(timeout: float = 25.0, since: int = -1):
     """电视端长轮询：挂住连接，直到有投屏指令/进度更新或超时。
-    since 是电视已处理的 seq；只有更新的当前投屏才立即返回，避免 WS+轮询并行空转。"""
+    返回 {"type":"cast"|"ctl"|"idle", ...}；idle 表示超时，电视立刻再挂一次即可。
+
+    since 是电视已处理的 seq：只有比它新的当前投屏才立即返回。
+    以前每次都把当前文件立即返回，轮询兜底会和 WS 并行空转（每秒多次），
+    导致 TV 反复处理同一 cast/ctl、播放卡顿。"""
     global _CAST_LAST_SEEN
     q = asyncio.Queue()
     _CAST_WAITERS.add(q)
@@ -6481,7 +6701,7 @@ async def cast_status():
     # WS，别的服务器不能因此显示「电视不在线」。
     online = bool(_TV_WS) or polled or bool(fresh_tv) or bool(local_tv) or (
         last_age is not None and last_age <= _TV_ONLINE_GRACE)
-    return JSONResponse({"tv_online": online, "seq": seq, "acked": acked,
+    return JSONResponse({"tv_online": online, "seq": seq, "acked": acked, "epoch": _CAST_EPOCH,
                          "age": round(time.time() - seen, 1) if seen else None,
                          "tv_ip": tv["ip"] if tv else None,
                          "tv_ver": tv["ver"] if tv else None,
@@ -6552,16 +6772,17 @@ async def tv_registry():
 _SERVER_REGISTRY_URL = _TV_PUBLIC_BASE + "/api/servers"
 _SERVER_ANNOUNCE_URL = _TV_PUBLIC_BASE + "/api/servers/announce"
 _SERVER_VERSION = os.environ.get("OCS_SERVER_VERSION") or "1.0"
+_SERVER_TTL = 900.0
+_SERVER_CACHE_TTL = 60.0
 _SERVER_ANNOUNCE_INTERVAL = 300.0
 _SERVER_ANNOUNCE_POLL = 10.0
-_SERVER_TTL = 900.0
-_SERVER_REGISTRY: Dict[str, dict] = {}
-_SERVER_REGISTRY_LOCK = threading.Lock()
-_SERVER_CACHE_TTL = 60.0
 _SERVER_CACHE = {"at": 0.0, "servers": [], "error": None}
 _SERVER_CACHE_LOCK = threading.Lock()
+_SERVER_CACHE_LAST = {"key": None}
 _SERVER_SELF = {"name": "", "lan_base": "", "public_base": "", "version": _SERVER_VERSION, "at": ""}
 _SERVER_ANNOUNCE_STARTED = {"done": False}
+_SERVER_REGISTRY: Dict[str, dict] = {}
+_SERVER_REGISTRY_LOCK = threading.Lock()
 
 
 def _server_name() -> str:
@@ -6573,10 +6794,17 @@ def _server_public_base() -> str:
 
 
 def _read_lan_base() -> str:
-    """读宿主机任务每分钟写入的 lan_base.txt（19082/19086），不扫网段、不写死 IP。"""
+    """读宿主机任务每分钟写入的 lan_base.txt（19082/19086）。
+
+    host-network 容器（202）没有这个文件时，用 UDP connect 让内核选出口网卡，
+    取本机地址；仍然不扫描。bridge 容器取到 172.x 时返回空，等宿主机任务写文件。
+    """
     candidates = [
         os.path.join(os.getcwd(), "lan_base.txt"),
         "/data/lan_base.txt",
+        # 19082：项目根 lan_base.txt（src/obs 上两级）
+        os.path.join(os.path.dirname(__file__), "..", "..", "lan_base.txt"),
+        # 19086：obs_ref/src/obs 上三级才是 wrapper 根，lan_base.txt 在 wrapper 根
         os.path.join(os.path.dirname(__file__), "..", "..", "..", "lan_base.txt"),
     ]
     for path in candidates:
@@ -6590,6 +6818,19 @@ def _read_lan_base() -> str:
     env = (os.environ.get("OCS_LAN_BASE") or "").strip()
     if env.startswith("http://") or env.startswith("https://"):
         return env.rstrip("/")
+    try:
+        import socket as _socket
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        try:
+            # UDP connect 不发包，只让内核按默认路由选一个本机地址
+            sock.connect(("223.5.5.5", 53))
+            ip = sock.getsockname()[0]
+        finally:
+            sock.close()
+        if ip and not ip.startswith(("127.", "169.254.", "172.", "192.168.65.")):
+            return "http://%s:%d" % (ip, PORT)
+    except Exception:
+        pass
     return ""
 
 
@@ -6602,7 +6843,7 @@ _CAST_CURRENT_LOGGED = {"seq": None}
 
 
 def _cast_known_hosts() -> set:
-    """配置里出现过的域名/主机：显式 source_base 只额外放行这些。"""
+    """配置里出现过的域名/主机 + 家族实例注册表：显式 source_base 只额外放行这些。"""
     hosts = set()
     for key in _CAST_BASE_ENV_KEYS:
         raw = os.environ.get(key) or (url_head if key == "URL_HEAD" else "")
@@ -6612,6 +6853,23 @@ def _cast_known_hosts() -> set:
             host = ""
         if host:
             hosts.add(host)
+    # 家族实例（每台启动/每 5 分钟上报）：允许投屏源指向别的实例。
+    # 典型场景：18118（bridge）探不到电视，把 cast 转发给 OCS，源是 obs.dimond.top；
+    # OCS 只认配置里出现过的域名，必须把注册表里的 public_base/lan_base 也算进来。
+    try:
+        regs = (_server_registry_snapshot() if _is_public_registry_self()
+                else _fetch_public_servers())
+    except Exception:
+        regs = []
+    for rec in regs:
+        for key in ("public_base", "lan_base"):
+            raw = str(rec.get(key) or "")
+            try:
+                host = (urllib_parse.urlsplit(raw).hostname or "").lower().rstrip(".")
+            except Exception:
+                host = ""
+            if host:
+                hosts.add(host)
     return hosts
 
 
@@ -6748,8 +7006,15 @@ def _fetch_public_servers(force: bool = False) -> list:
         except Exception as exc:
             error = str(exc)
         _SERVER_CACHE.update({"at": time.time(), "servers": servers, "error": error})
-        if error:
-            log_line("[servers] 公网服务注册表查询失败（%s）：%s；等下一轮" % (_SERVER_REGISTRY_URL, error))
+        key = ("err:" + error) if error else "ok:" + ",".join(
+            "%s=%s" % (s["name"], s["lan_base"]) for s in servers)
+        if key != _SERVER_CACHE_LAST["key"]:
+            _SERVER_CACHE_LAST["key"] = key
+            if error:
+                log_line("[servers] 公网服务注册表查询失败（%s）：%s；等下一轮" % (_SERVER_REGISTRY_URL, error))
+            else:
+                log_line("[servers] 公网服务注册表：%s" % ", ".join(
+                    "%s=%s" % (s["name"], s["lan_base"] or "-") for s in servers))
         return [dict(s) for s in servers]
 
 
@@ -6804,57 +7069,32 @@ def _start_server_announcer() -> None:
     threading.Thread(target=_loop, name="server-registry-announce", daemon=True).start()
 
 
-@app.api_route("/api/net", methods=["GET", "HEAD"])
-async def api_net():
-    """返回本机当前内网地址（宿主机写的 lan_base.txt），供服务列表刷新。
-
-    每次请求都重读文件，不缓存旧 IP；文件缺失时才回源公网 /api/servers。
-    不扫网段、不读固定 IP。
-    """
-    name = _server_name()
-    lan_base = _read_lan_base()
-    source = "local_file" if lan_base else "none"
-    rec = {}
-    if not lan_base:
-        servers = await asyncio.to_thread(_fetch_public_servers)
-        me = next((s for s in servers if s.get("name") == name), None)
-        if me is None:
-            me = next((s for s in servers if s.get("public_base") == _server_public_base()), None)
-        if me:
-            lan_base = str(me.get("lan_base") or "").strip()
-            rec = me
-            source = "public_registry"
-    parsed = urllib_parse.urlparse(lan_base)
-    return JSONResponse({
-        "ok": bool(lan_base),
-        "name": name,
-        "lan_base": lan_base,
-        "host": parsed.hostname or "",
-        "port": parsed.port or (443 if parsed.scheme == "https" else 80),
-        "public_base": rec.get("public_base") or _server_public_base(),
-        "version": rec.get("version") or _SERVER_VERSION,
-        "source": source,
-        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    })
+def _prune_server_registry(now=None) -> None:
+    now = now or time.time()
+    with _SERVER_REGISTRY_LOCK:
+        for key, rec in list(_SERVER_REGISTRY.items()):
+            if now - (rec.get("last_seen") or 0) > _SERVER_TTL:
+                _SERVER_REGISTRY.pop(key, None)
 
 
 def _server_registry_snapshot() -> list:
     now = time.time()
+    _prune_server_registry(now)
     out = []
     with _SERVER_REGISTRY_LOCK:
-        for key, rec in list(_SERVER_REGISTRY.items()):
-            last_seen = rec.get("last_seen") or 0
-            if now - last_seen > _SERVER_TTL:
-                _SERVER_REGISTRY.pop(key, None)
-                continue
-            out.append({"name": rec.get("name") or key,
-                        "lan_base": rec.get("lan_base") or "",
-                        "public_base": rec.get("public_base") or "",
-                        "version": rec.get("version") or "",
-                        "at": rec.get("at") or "",
-                        "last_seen": last_seen,
-                        "age_sec": round(now - last_seen, 1)})
-    out.sort(key=lambda r: r.get("name") or "")
+        for rec in list(_SERVER_REGISTRY.values()):
+            seen_at = rec.get("last_seen") or 0
+            out.append({
+                "name": rec.get("name") or "",
+                "lan_base": rec.get("lan_base") or "",
+                "public_base": rec.get("public_base") or "",
+                "version": rec.get("version") or "",
+                "at": rec.get("at") or "",
+                "last_seen": datetime.fromtimestamp(seen_at).isoformat(timespec="seconds"),
+                "last_seen_ts": round(seen_at, 3),
+                "age_sec": int(max(0.0, now - seen_at)),
+            })
+    out.sort(key=lambda r: r["name"])
     return out
 
 
@@ -6881,6 +7121,8 @@ async def server_announce(request: Request):
         for k, rec in list(_SERVER_REGISTRY.items()):
             if now - (rec.get("last_seen") or 0) > _SERVER_TTL:
                 _SERVER_REGISTRY.pop(k, None)
+    with _SERVER_CACHE_LOCK:
+        _SERVER_CACHE["at"] = 0.0
     log_line("[servers] 报到 %s lan=%s public=%s" % (name, lan_base or "-", public_base or "-"))
     return JSONResponse({"ok": True,
                          "registered": {"name": name, "lan_base": lan_base,
@@ -6922,52 +7164,118 @@ async def tv_presence():
 async def cast_ack(request: Request):
     """电视端回执：播放器拿到第一帧（onPrepared）后调用，告诉服务端「真的放起来了」。
 
-    网页端拿到 /api/cast 返回的 seq 后轮询 /api/cast/status，
-    只有 acked >= seq 才显示「已投屏」；否则说明电视没接住（没开 App / 格式不支持）。"""
+    只认当前 seq/epoch：迟到的旧 ack 不标记新投屏；当前 seq 的 ack 同时视为切换 ready，
+    触发一次最后 seek 补发（见 _cast_switch_flush）。"""
     global _CAST_ACK
     try:
         body = await request.json()
     except Exception:
         body = {}
     seq = 0
+    epoch = ""
     if isinstance(body, dict):
         try:
             seq = int(body.get("seq") or 0)
         except (TypeError, ValueError):
             seq = 0
+        epoch = str(body.get("epoch") or "").strip()
+    if epoch and epoch != _CAST_EPOCH:
+        # 跨实例 ack（电视把回执发给 source_base 实例）或旧实例残留：不据此改状态，
+        # 但仍按 seq 校验后转发/记账，避免把正在播的新 cast 卡在「等待电视」。
+        log_line("[cast] ack epoch 不匹配 tv_epoch=%s current=%s（按 seq 校验）"
+                 % (epoch[:16], _CAST_EPOCH))
     with _CAST_LOCK:
         # ACK_RESET_ON_CAST: ignore late acks from an older cast.
         if seq == _CAST_STATE["seq"] and seq > _CAST_ACK:
             _CAST_ACK = seq
         acked = _CAST_ACK
-    return JSONResponse({"ok": True, "acked": acked})
+        current = int(_CAST_STATE.get("seq") or 0)
+    fwd = globals().get("_forward_ocs")
+    if fwd is not None and seq > 0 and _server_name() != "ocs":
+        remote = await asyncio.to_thread(fwd, "/api/cast/ack", {"seq": seq})
+        if isinstance(remote, dict):
+            try:
+                acked = max(acked, int(remote.get("acked") or 0))
+            except (TypeError, ValueError):
+                pass
+    if seq == current and seq > 0:
+        asyncio.create_task(_cast_switch_flush(seq))
+    return JSONResponse({"ok": True, "acked": acked, "seq": current,
+                         "epoch": _CAST_EPOCH})
 
 
 @app.post("/api/cast")
 async def cast_play(request: Request):
-    """手机端投屏：body {"file": "xxx.mp4"}；file 为空表示停止投屏。"""
+    """手机端投屏（含快速切换事务）。
+
+    body {"file": "...", "epoch": "...", "seq": N, "source_base": "..."}
+      - epoch/seq 是客户端上次看到的服务端状态：过期就拒绝，绝不改坏当前状态；
+      - 切换前先 stop 旧视频，再下发新 file + source_base + 新 seq；
+      - 切换期间 ctl 暂停，只记最后目标；电视 ack（ready）后补一次最后 seek。
+    file 为空表示停止投屏。"""
     global _CAST_ACK
     try:
         body = await request.json()
     except Exception:
         body = {}
-    name = (body.get("file") or "").strip() if isinstance(body, dict) else ""
-    source_base = _cast_source_base(request, body)
-    log_line("[cast] 收到 cast file=%s source_base=%s" % (name or "停止", source_base or "-"))
+    if not isinstance(body, dict):
+        body = {}
+    name = (body.get("file") or "").strip()
+    if "_cast_source_base" in globals():
+        source_base = _cast_source_base(request, body)
+    else:
+        source_base = (body.get("source_base") or "").strip() or None
+    req_epoch = str(body.get("epoch") or "").strip()
+    try:
+        req_seq = int(body.get("seq") or 0)
+    except (TypeError, ValueError):
+        req_seq = 0
+    if req_epoch and req_epoch != _CAST_EPOCH:
+        log_line("[cast] 拒绝过期 epoch=%s current=%s" % (req_epoch, _CAST_EPOCH))
+        return JSONResponse({"ok": False, "error": "stale_epoch",
+                             "epoch": _CAST_EPOCH,
+                             "seq": int(_CAST_STATE.get("seq") or 0)},
+                            status_code=409)
     with _CAST_LOCK:
         prev_file = _CAST_STATE.get("file")
+        cur_seq = int(_CAST_STATE.get("seq") or 0)
+        cur_file = _CAST_STATE.get("file")
+        cur_base = _CAST_STATE.get("source_base")
+        dedupe = bool(name and req_seq and req_seq == cur_seq and name == cur_file
+                      and (source_base or None) == (cur_base or None))
+        snap = dict(_CAST_STATE) if dedupe else None
+    if snap is not None:
+        snap["acked"] = _CAST_ACK
+        snap["deduped"] = True
+        snap["switching"] = False
+        log_line("[cast] 重复 cast 已存在 seq=%s file=%s（不改状态）" % (cur_seq, name))
+        return JSONResponse(snap)
+    # 切换前先停旧视频（同一个文件重复投不做 stop，保持当前播放）
+    tv = await asyncio.to_thread(_discover_tv, True)
+    if name and prev_file and prev_file != name:
+        stopped = await asyncio.to_thread(_cast_stop_tv, tv) if tv else False
+        log_line("[cast] 切换前停止旧视频 prev=%s tv=%s stopped=%s"
+                 % (prev_file, tv.get("ip") if tv else None, stopped))
+    with _CAST_LOCK:
         _CAST_STATE["seq"] += 1
         # ACK_RESET_ON_CAST: never reuse a previous cast's ack for a new seq.
         _CAST_ACK = 0
         _CAST_STATE["file"] = name or None
         _CAST_STATE["at"] = time.time()
         _CAST_STATE["source_base"] = source_base
-        _CAST_LAST_CTL.update({"pos": -1.0, "paused": None, "rate": -1.0})
+        if "_CAST_LAST_CTL" in globals():
+            _CAST_LAST_CTL.update({"pos": -1.0, "paused": None, "rate": -1.0})
         state = dict(_CAST_STATE)
-        state["acked"] = _CAST_ACK
-    _cast_broadcast({"type": "cast", "seq": state["seq"], "file": state["file"], "source_base": source_base, "epoch": _CAST_EPOCH})
-    # 探到电视就直接推过去（不用等它轮询，也不要求它连的是本机）；探不到就走原来的轮询通道。
-    tv = await asyncio.to_thread(_discover_tv, True)
+        state["acked"] = 0
+    state["epoch"] = _CAST_EPOCH
+    if name:
+        _cast_switch_begin(state["seq"])
+    else:
+        _cast_switch_abort()
+    cast_event = {"type": "cast", "seq": state["seq"], "file": state["file"] or "",
+                  "source_base": source_base, "epoch": _CAST_EPOCH}
+    if "_cast_broadcast" in globals():
+        _cast_broadcast(cast_event)
     pushed = False
     reverse_ws = False
     play_base = None
@@ -6975,48 +7283,61 @@ async def cast_play(request: Request):
         play_base = source_base or _tv_play_base(tv)
         log_line("[cast] play base=%s tv=%s file=%s" % (play_base, tv.get("ip"), name))
         # TV 主动 WS 没连上时，先由服务端反向 WS 发控制；不要用 HTTP /play 冒充。
-        if not _TV_WS:
+        if "_reverse_ws_send" in globals() and not globals().get("_TV_WS"):
             reverse_ws = await asyncio.to_thread(
                 _reverse_ws_send, tv,
                 {"type": "cast", "seq": state["seq"], "file": name,
                  "source_base": play_base, "epoch": _CAST_EPOCH,
                  "pos": 0, "paused": False, "rate": 1},
-                True,
-            )
+                True)
         if not reverse_ws:
             pushed = await asyncio.to_thread(_push_play, tv, name, state["seq"], play_base)
     elif tv:
         # 空 file 是停止投屏：必须把 stop 推到电视，不能只改服务端状态。
-        if not _TV_WS:
+        if "_reverse_ws_send" in globals() and not globals().get("_TV_WS"):
             reverse_ws = await asyncio.to_thread(
                 _reverse_ws_send, tv,
                 {"type": "stop", "seq": state["seq"], "file": "",
                  "source_base": source_base, "epoch": _CAST_EPOCH},
-                False,
-            )
+                False)
         if not reverse_ws:
-            pushed = await asyncio.to_thread(_push_stop, tv)
-        if pushed and prev_file:
-            threading.Thread(target=_stop_retry, args=(tv, state["seq"], prev_file),
+            pushed = await asyncio.to_thread(_cast_stop_tv, tv)
+        retry = globals().get("_stop_retry")
+        if pushed and prev_file and retry is not None:
+            threading.Thread(target=retry, args=(tv, state["seq"], prev_file),
                              name="cast-stop-retry", daemon=True).start()
-    if pushed or reverse_ws:
-        # push/反向 WS 成功就是一次最近成功接触：即使后面 probe 偶发失败，ctl/status 也有 tv 可用。
-        _remember_tv(tv)
     state["pushed"] = pushed
     state["reverse_ws"] = reverse_ws
+    if not pushed and not reverse_ws and "_forward_ocs" in globals() and _server_name() != "ocs":
+        # 本实例没有可直推的电视：交给 OCS 公网实例，本地事务结束（旧行为保留）
+        remote = await asyncio.to_thread(_forward_ocs, "/api/cast",
+                                         {"file": name, "source_base": source_base})
+        if isinstance(remote, dict) and remote.get("seq") is not None:
+            remote["forwarded_to_ocs"] = True
+            remote["local_seq"] = int(state["seq"])
+            remote["local_epoch"] = _CAST_EPOCH
+            _cast_switch_abort()
+            log_line("[cast] 已转发 OCS：%s" % (name or "停止"))
+            return JSONResponse(remote)
+    remember = globals().get("_remember_tv")
+    if (pushed or reverse_ws) and remember is not None:
+        remember(tv)
     state["tv_ip"] = tv["ip"] if tv else None
     state["base"] = play_base
     state["source_base"] = source_base
-    log_line("[cast] " + ("停止" if not name else name) + (" → 推送 %s" % tv["ip"] if pushed else ""))
+    state["switching"] = bool(name)
+    log_line("[cast] " + ("停止" if not name else name)
+             + (" → 推送 %s" % tv["ip"] if pushed else "")
+             + (" switching=1" if name else " switching=0"))
     return JSONResponse(state)
 
 
 @app.post("/api/cast/ctl")
 async def cast_ctl(request: Request):
-    """手机端同步：{"pos": 秒, "paused": bool, "rate": 倍速}。
+    """手机端同步：{"pos": 秒, "paused": bool, "rate": 倍速, "seq": N, "epoch": "..."}。
 
-    网页是 https、电视是 http，浏览器直连会被混合内容拦掉，所以由服务端中转。
-    手机是遥控器：位置、暂停、倍速都以手机为准。"""
+    只认当前 seq/epoch：旧请求直接丢弃，不覆盖新状态。
+    切换中只记最后目标 pos（不回放中间态），电视 ack 后由 _cast_switch_flush 补一次 seek。"""
     try:
         body = await request.json()
     except Exception:
@@ -7032,40 +7353,71 @@ async def cast_ctl(request: Request):
     except (TypeError, ValueError):
         rate = 0.0
     paused = bool(body.get("paused"))
-    # 轮询通道也要拿到进度：电视在跨网段（0.x 推不进 8.x）时只能靠 /api/cast/current，
-
-    # 所以把手机上报的 pos/paused/rate 一并记进 _CAST_STATE，随 cast/current 下发。
-
+    req_epoch = str(body.get("epoch") or "").strip()
+    try:
+        req_seq = int(body.get("seq") or 0)
+    except (TypeError, ValueError):
+        req_seq = 0
     with _CAST_LOCK:
-        last = dict(_CAST_LAST_CTL)
+        cur_epoch = _CAST_EPOCH
+        cur_seq = int(_CAST_STATE.get("seq") or 0)
+    if req_epoch and req_epoch != cur_epoch:
+        return JSONResponse({"ok": False, "stale": True, "reason": "epoch",
+                             "epoch": cur_epoch, "seq": cur_seq}, status_code=409)
+    if req_seq and req_seq != cur_seq:
+        return JSONResponse({"ok": False, "stale": True, "reason": "seq",
+                             "seq": cur_seq, "epoch": cur_epoch}, status_code=409)
+    if _cast_switch_active():
+        _cast_switch_queue(pos, paused, rate)
+        with _CAST_LOCK:
+            _CAST_STATE["pos"] = pos
+            _CAST_STATE["paused"] = paused
+            _CAST_STATE["rate"] = rate
+        log_line("[cast] 切换中暂存 ctl seq=%s pos=%.2f paused=%s" % (cur_seq, pos, paused))
+        return JSONResponse({"ok": True, "queued": True, "switching": True,
+                             "seq": cur_seq, "epoch": cur_epoch})
+    with _CAST_LOCK:
+        last = dict(_CAST_LAST_CTL) if "_CAST_LAST_CTL" in globals() else {}
         duplicate = (last.get("paused") == paused
                      and abs(rate - float(last.get("rate") if last.get("rate") is not None else -1)) < 0.05
                      and abs(pos - float(last.get("pos") if last.get("pos") is not None else -1)) < 0.75)
         _CAST_STATE["pos"] = pos
         _CAST_STATE["paused"] = paused
         _CAST_STATE["rate"] = rate
-        if not duplicate:
+        if not duplicate and "_CAST_LAST_CTL" in globals():
             _CAST_LAST_CTL.update({"pos": pos, "paused": paused, "rate": rate})
     if duplicate:
-        return JSONResponse({"ok": True, "skipped": True, "reason": "unchanged"})
-    _cast_broadcast({"type": "ctl", "pos": pos, "paused": paused, "rate": rate, "epoch": _CAST_EPOCH})
-    # 非阻塞：本次探测有效就用它；过期后回退最近成功 probe/push 的电视，
-    # 不能因为一次探测失败就 503（push 刚成功时电视明明可用）。
-    fresh_tv, last_tv, _ = _tv_cache_view()
-    tv = fresh_tv or last_tv
-    _kick_tv_probe()
+        return JSONResponse({"ok": True, "skipped": True, "reason": "unchanged",
+                             "seq": cur_seq, "epoch": cur_epoch})
+    if "_cast_broadcast" in globals():
+        _cast_broadcast({"type": "ctl", "pos": pos, "paused": paused, "rate": rate,
+                         "seq": cur_seq, "epoch": cur_epoch})
+    tv = _cast_current_tv()
+    kick = globals().get("_kick_tv_probe")
+    if kick is not None:
+        try:
+            kick()
+        except Exception:
+            pass
+    if not tv and "_forward_ocs" in globals() and _server_name() != "ocs":
+        remote = await asyncio.to_thread(_forward_ocs, "/api/cast/ctl",
+                                         {"pos": pos, "paused": paused, "rate": rate})
+        if isinstance(remote, dict):
+            remote["forwarded_to_ocs"] = True
+            return JSONResponse(remote)
     if not tv:
-        return JSONResponse({"ok": False, "error": "no tv"}, status_code=503)
-    if not _TV_WS:
+        return JSONResponse({"ok": False, "error": "no tv", "seq": cur_seq,
+                             "epoch": cur_epoch}, status_code=503)
+    ok = False
+    if "_reverse_ws_send" in globals() and not globals().get("_TV_WS"):
         ok = await asyncio.to_thread(
             _reverse_ws_send, tv,
             {"type": "ctl", "pos": pos, "paused": paused, "rate": rate,
-             "epoch": _CAST_EPOCH},
-            False,
-        )
+             "epoch": _CAST_EPOCH}, False)
     else:
         ok = await asyncio.to_thread(_push_ctl, tv, pos, paused, rate)
-    return JSONResponse({"ok": ok, "tv_ip": tv["ip"]})
+    return JSONResponse({"ok": ok, "tv_ip": tv["ip"], "seq": cur_seq,
+                         "epoch": cur_epoch})
 
 
 # ===========================================================================
@@ -7301,24 +7653,33 @@ async def hls_cron_status():
 
 @app.get("/hls/{filename}/{path:path}")
 async def hls_playlist(filename: str, path: str):
-    """HLS 播放列表和分片"""
+    """HLS 播放列表和分片。
+
+    m3u8 必须 no-cache（切换版本后立刻拿到新序列）；旧版本产物只重建被请求的这一个，
+    不在启动/全量扫描时批量重压。"""
     hls_dir = os.path.join(get_hls_dir(), filename)
     file_path = os.path.join(hls_dir, path)
-
-    if not os.path.exists(os.path.join(hls_dir)):
+    if not os.path.exists(hls_dir):
         raise HTTPException(status_code=404, detail="HLS 目录不存在")
-
+    stale_build = False
+    if path.endswith(".m3u8") and is_hls_candidate(filename):
+        if not hls_exists(filename) and not hls_slow_timeout_get(filename):
+            stale_build = True
+    if stale_build:
+        asyncio.create_task(generate_hls(filename))
+        return JSONResponse({"ok": False, "building": True, "retry_after": 5},
+                            status_code=503,
+                            headers={"Retry-After": "5",
+                                     "Cache-Control": "no-cache, must-revalidate"})
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="文件不存在")
-
     if path.endswith(".m3u8"):
         resp = FileResponse(file_path, media_type="application/vnd.apple.mpegurl")
         resp.headers["Cache-Control"] = "no-cache, must-revalidate"
         return resp
-    else:
-        resp = FileResponse(file_path, media_type="video/mp2t")
-        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-        return resp
+    resp = FileResponse(file_path, media_type="video/mp2t")
+    resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return resp
 
 @app.post("/compress/{filename}")
 async def compress_video(filename: str):
@@ -8322,6 +8683,7 @@ async def post_hls_cron(request: Request):
     set_hls_cron_enabled(enabled)
     log_line(f"HLS 全量转码开关 -> {'开启' if enabled else '关闭'}")
     if enabled:
+        # 打开即排队一次全量补扫（后台串行；不阻塞本请求）
         asyncio.create_task(sweep_missing_hls(trigger="enable"))
     return {"enabled": enabled, "hour": HLS_CRON_HOUR,
             "minute": HLS_CRON_MINUTE, "tz": HLS_CRON_TZ,

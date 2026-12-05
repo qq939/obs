@@ -51,6 +51,7 @@
     const progressText = document.getElementById('progressText');
     const cancelBtn = document.getElementById('cancelBtn');
     const fabUpload = document.getElementById('fabUpload');
+
     // R32: 手机长按不选文字/不弹 iOS 长按菜单（仅 /video 页面）。
     // 只阻止 selectstart/contextmenu 默认行为，不碰 touchstart/touchend，
     // 长按 5x + 松手切换播放/暂停的既有逻辑保持原样；主页面 / 不加载本文件。
@@ -64,7 +65,6 @@
             if (!isEditable(e.target)) e.preventDefault();
         });
     })();
-
 
     // ---------------------------------------------------------------- state
     let videos = [];
@@ -89,9 +89,7 @@
     let castOn = false;
     let castFile = '';
     let castBusy = false;
-    let castPending = false;
     let castAbort = false;
-    let castFollowTimer = 0;
     let castHint = '';
     let castHintUntil = 0;
     let castSyncTimer = 0;
@@ -106,10 +104,8 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
     let castSeq = 0;
     let castEpoch = '';
     let castGen = 0;
-    let castSwitching = false;
-    let castInFlight = false;
-    let castSwitchPending = '';
-    let castSwitchPos = 0;
+    let castInFlight = 0;   // 正在发送的切换请求数：只用来在切换期间暂停 ctl，不排队
+    let castInFlightTarget = '';   // 正在切过去的文件：连点回原视频时用它判断是否要再发一次
 
     const positions = new Map();  // 内存缓存，刷新丢失
     const POS_KEY = 'obs-play-pos-v1';  // localStorage key
@@ -1703,8 +1699,7 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
             // 投屏中是持续状态：一直高亮，和 AirPlay 那种一次性按钮区分开
             castTvBtn.classList.toggle('active', castOn);
             castTvBtn.style.opacity = (tvOnline || castOn) ? '' : '0.4';
-            if (castSwitching) castTvBtn.textContent = '切换中…';
-            else if (castBusy) castTvBtn.textContent = '投屏中…';
+            if (castBusy) castTvBtn.textContent = '投屏中…';
             else if (castHint && Date.now() < castHintUntil) castTvBtn.textContent = castHint;
             else castTvBtn.textContent = castOn ? '已投屏' : '投屏到电视';
             castTvBtn.title = tvOnline
@@ -1819,59 +1814,36 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
             } catch (err) {}
         }
 
-        // 换视频后把新视频推过去。连点 A/B/C 只发最后一次（400ms 防抖）。
+        // R37 立即切换：换视频后马上推新视频，不防抖、不排队、不人为延迟。
+        // 连点 A/B/C 会各发一次 /api/cast；旧请求返回时按 castGen 丢弃，
+        // 最终以服务端 seq/epoch + 电视 ready 为准（服务端事务 / 最后 seek 保持不变）。
         castFollowHook = function () {
             if (!castOn) return;
             const now = currentCastFile();
             if (!now) return;
-            if (now === castFile && !castInFlight) {
-                castSwitchPending = '';
-                castSwitching = false;
-                paintCastBtn();
-                return;
-            }
-            castSwitchPending = now;   // 新点击只更新 pending，绝不并发发请求
-            castSwitching = true;
-            paintCastBtn();
-            if (castInFlight) return;  // 切换中：等这一轮结束再追最后目标
-            clearTimeout(castFollowTimer);
-            castFollowTimer = setTimeout(castFireSwitch, 400);
+            // now === castFile 且没有在途切换：电视已经就是这条，什么都不用发。
+            // 但若正在切去别的视频（castFile 还没更新）而用户又点回 castFile，
+            // 必须再发一次，否则在途请求落地后电视会停在中途那条上。
+            if (now === castFile && castInFlight === 0) return;
+            if (castInFlight > 0 && now === castInFlightTarget) return;   // 已经在切这条，不重复发
+            castSwitchTo(now);
         };
 
-        async function castFireSwitch() {
-            if (!castOn) {
-                castSwitching = false;
-                paintCastBtn();
-                return;
-            }
-            const target = castSwitchPending;
-            if (!target) {
-                castSwitching = false;
-                paintCastBtn();
-                return;
-            }
-            if (target === castFile && !castInFlight) {
-                castSwitchPending = '';
-                castSwitching = false;
-                paintCastBtn();
-                return;
-            }
-            castInFlight = true;
-            castSwitching = true;
+        async function castSwitchTo(target) {
             const gen = ++castGen;              // 新一代：旧响应一律丢弃
+            castInFlightTarget = target;
             // 只记最后目标 pos；真正 seek 等新视频 ready 后补一次
             const entry = playlistWindow && playlistWindow[2];
-            castSwitchPos = (entry && typeof entry.t === 'number' && isFinite(entry.t))
+            const pos = (entry && typeof entry.t === 'number' && isFinite(entry.t))
                 ? entry.t
                 : ((video && isFinite(video.currentTime)) ? video.currentTime : 0);
+            castInFlight++;                     // 只用于切换期间暂停 ctl，不发队列
             castSyncStop();                     // 切换期间前端不连续发 ctl
-            paintCastBtn();
             const res = await sendCast(target, true);
-            castInFlight = false;
+            castInFlight = Math.max(0, castInFlight - 1);
             if (gen !== castGen || castAbort) return;   // 旧请求返回：丢弃
             if (res.stale) {
-                castSwitching = false;
-                castSwitchPending = '';
+                castInFlightTarget = '';
                 hintCast('服务器已切换，请重试', 3000);
                 paintCastBtn();
                 return;
@@ -1881,31 +1853,17 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
                 castCtlLast = { pos: -1, paused: null, rate: -1 };
                 // 新视频 ready：只补一次最后 seek（不连续发 ctl）
                 const livePos = (video && isFinite(video.currentTime) && video.currentTime > 0)
-                    ? video.currentTime : castSwitchPos;
+                    ? video.currentTime : pos;
                 await castSendCtlAt(livePos);
                 castOn = true;
                 castSyncStart();
             } else {
                 castOn = false;
                 castFile = '';
-                castSwitchPending = '';
+                castInFlightTarget = '';
                 hintCast(res.pushed ? '电视没响应' : '电视不在线', 4000);
             }
-            castSwitching = false;
-            // 切换中又点了别的：只追最后一次
-            if (castOn && castSwitchPending && castSwitchPending !== castFile) {
-                castSchedulePendingSwitch();
-            } else {
-                castSwitchPending = '';
-                paintCastBtn();
-            }
-        }
-
-        function castSchedulePendingSwitch() {
-            castSwitching = true;
             paintCastBtn();
-            clearTimeout(castFollowTimer);
-            castFollowTimer = setTimeout(castFireSwitch, 120);
         }
 
         // ---- 投屏同步：手机当遥控器，进度/暂停/倍速每 0.5 秒对齐一次 ----
@@ -1915,7 +1873,7 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
                 castSyncStop();
                 return;
             }
-            if (castSwitching || castInFlight) return;  // 切换中暂停 ctl，只记最后目标
+            if (castInFlight > 0) return;  // 切换请求还没回来：先不推 ctl，等 ready 后补一次 seek
             const v = video;
             if (!v) return;
             // 倒放（第一页 -3x）电视放不了，这一拍不推倍速，只跟着暂停/进度
@@ -1966,17 +1924,15 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
             castTvBtn.addEventListener('click', async (e) => {
                 e.stopPropagation();
                 const castLabel = castTvBtn.textContent.trim();
-                if (castOn || castBusy || castSwitching || castLabel === '已投屏'
-                    || castLabel === '投屏中…' || castLabel === '切换中…') {
-                    // 只要已经进入投屏/切换态，再点就必须发停止；不能因为 in-flight 把停止吞掉。
+                if (castOn || castBusy || castLabel === '已投屏'
+                    || castLabel === '投屏中…') {
+                    // 只要已经进入投屏态，再点就必须发停止；不能因为 in-flight 把停止吞掉。
                     castAbort = true;
                     castGen++;
-                    clearTimeout(castFollowTimer);
-                    castSwitchPending = '';
-                    castSwitching = false;
                     castBusy = false;
                     castOn = false;
                     castFile = '';
+                    castInFlightTarget = '';
                     castSyncStop();
                     paintCastBtn();
                     await sendCast('', false);
@@ -2012,6 +1968,39 @@ let castCtlLast = { pos: -1, paused: null, rate: -1 };
         }
         refreshCastStatus();
         setInterval(refreshCastStatus, 5000);
+
+        // ---- 无线显示（Miracast）----
+        // 只能「打开电视自带的投屏接收界面」：Miracast 走 Wi-Fi Direct，手机和电视
+        // 得在同一房间直连，服务器代替不了连接，所以先讲清楚，再去点电视上的入口。
+        const wirelessBtn = document.getElementById('btnWireless');
+        let wirelessTimer = 0;
+        function wirelessLabel(text, ms) {
+            if (!wirelessBtn) return;
+            wirelessBtn.textContent = text;
+            clearTimeout(wirelessTimer);
+            wirelessTimer = setTimeout(() => {
+                wirelessBtn.textContent = '无线显示';
+                wirelessBtn.style.opacity = '';
+            }, ms);
+        }
+        if (wirelessBtn) {
+            wirelessBtn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                wirelessBtn.style.opacity = '0.6';
+                wirelessLabel('手机需在同一房间用系统投屏', 2400);
+                // 先让提示留在屏幕上，再发指令；否则用户只看到电视动了，不知道手机要做什么
+                await new Promise((res) => setTimeout(res, 1200));
+                try {
+                    const r = await fetch('/api/cast/wireless-display', { method: 'POST', cache: 'no-store' });
+                    const d = await r.json();
+                    if (d.ok) wirelessLabel('电视已打开投屏', 3000);
+                    else if (d.error === 'no tv') wirelessLabel('电视不在线', 3000);
+                    else wirelessLabel('电视没有投屏入口', 3500);
+                } catch (err) {
+                    wirelessLabel('请求失败', 3000);
+                }
+            });
+        }
 
         if (!NATIVE_HLS) {
             // 非 Safari 没有 AirPlay：只藏 AirPlay 按钮，整行由 syncCastRow 决定
