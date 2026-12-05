@@ -6933,7 +6933,7 @@ async def cast_ack(request: Request):
         except (TypeError, ValueError):
             seq = 0
     with _CAST_LOCK:
-        if seq > _CAST_ACK:
+        if seq == _CAST_STATE["seq"] and seq > _CAST_ACK:
             _CAST_ACK = seq
         acked = _CAST_ACK
     return JSONResponse({"ok": True, "acked": acked})
@@ -6942,6 +6942,7 @@ async def cast_ack(request: Request):
 @app.post("/api/cast")
 async def cast_play(request: Request):
     """手机端投屏：body {"file": "xxx.mp4"}；file 为空表示停止投屏。"""
+    global _CAST_ACK
     try:
         body = await request.json()
     except Exception:
@@ -6952,6 +6953,7 @@ async def cast_play(request: Request):
     with _CAST_LOCK:
         prev_file = _CAST_STATE.get("file")
         _CAST_STATE["seq"] += 1
+        _CAST_ACK = 0
         _CAST_STATE["file"] = name or None
         _CAST_STATE["at"] = time.time()
         _CAST_STATE["source_base"] = source_base
