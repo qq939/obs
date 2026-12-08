@@ -105,7 +105,8 @@ STREAM_DOWNLOAD_CHUNK_SIZE = 40 * 1024 * 1024
 # 使用位置：__main__ 中的 uvicorn.run(...)
 UVICORN_CONFIG = {
     "limit_concurrency": 1000,
-    "limit_max_requests": 10000,
+    # 0/None 禁用请求总数上限；旧值 10000 会让服务在累计请求后自行退出。
+    "limit_max_requests": None,
     "timeout_keep_alive": 300,
     "backlog": 2048,
 }
